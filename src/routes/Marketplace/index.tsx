@@ -11,10 +11,19 @@ import { useEffect, useState } from "react";
 import { showErrorDialog } from "@app/dialogs";
 import useMarketIndex from "@app/hooks/useMarketIndex";
 import { settingsManager } from "@app/settings";
+import { useProfileStore } from "@app/profiles/store";
+import { downloadAndInstall } from "@app/profiles/actions";
+import { useDirectories } from "@app/profiles/directories";
+import { getPathForProfile } from "@app/profiles/utils";
+import QueueStore from "@app/tasks/queue";
 
 function Marketplace() {
     const [selectedProfile, setSelectedProfile] = useState<MarketplaceProfile | undefined>(undefined);
+    const [isAddingAll, setIsAddingAll] = useState<boolean>(false);
     const marketIndexQuery = useMarketIndex();
+    const profiles = useProfileStore();
+    const directories = useDirectories();
+    const queue = QueueStore.useQueue();
 
     // Used for the "Updated!" tag
     useEffect(() => {
@@ -35,6 +44,34 @@ function Marketplace() {
     }
 
     const banner = localizeObject(marketIndex.banner, "en-US");
+
+    const handleAddAll = async (items: MarketplaceProfile[]) => {
+        if (isAddingAll) return;
+        setIsAddingAll(true);
+
+        try {
+            const eligibleItems = items.filter(item => {
+                const isInstalled = profiles.anyOfProfileUUID(item.uuid);
+                const isQueued = QueueStore.findTask(queue, item.uuid) !== undefined;
+                return !isInstalled && !isQueued;
+            });
+
+            for (const item of eligibleItems) {
+                const uuid = await profiles.activateProfile(item.url);
+                if (uuid) {
+                    const activeProfile = profiles.getProfileByUUID(uuid);
+                    if (activeProfile && directories.importantDirs) {
+                        const path = await getPathForProfile(directories, activeProfile);
+                        await downloadAndInstall(activeProfile, path);
+                    }
+                }
+            }
+        } catch (e) {
+            showErrorDialog(e as string);
+        } finally {
+            setIsAddingAll(false);
+        }
+    };
 
     const bannerStyles = [ styles.banner ];
     if (banner.useLightText) {
@@ -103,7 +140,9 @@ function Marketplace() {
                 </MarketplaceSection>
             }
             { setlists.length > 0 &&
-                <MarketplaceSection name="Official Setlists">
+                <MarketplaceSection name="Official Setlists"
+                    onAddAll={() => handleAddAll(setlists)}
+                    isAddAllDisabled={isAddingAll || setlists.every(i => profiles.anyOfProfileUUID(i.uuid))}>
                     {
                         setlists.map(i =>
                             <MarketplaceProfileView profile={i} setSelectedProfile={setSelectedProfile} key={i.uuid} />
@@ -112,7 +151,9 @@ function Marketplace() {
                 </MarketplaceSection>
             }
             { yarnSetlists.length > 0 &&
-                <MarketplaceSection name="Yet Another Rhythm Network Setlists">
+                <MarketplaceSection name="Yet Another Rhythm Network Setlists"
+                    onAddAll={() => handleAddAll(yarnSetlists)}
+                    isAddAllDisabled={isAddingAll || yarnSetlists.every(i => profiles.anyOfProfileUUID(i.uuid))}>
                     {
                         yarnSetlists.map(i =>
                             <MarketplaceProfileView profile={i} setSelectedProfile={setSelectedProfile} key={i.uuid} />
@@ -121,7 +162,9 @@ function Marketplace() {
                 </MarketplaceSection>
             }
             { venues.length > 0 &&
-                <MarketplaceSection name="Venues">
+                <MarketplaceSection name="Venues"
+                    onAddAll={() => handleAddAll(venues)}
+                    isAddAllDisabled={isAddingAll || venues.every(i => profiles.anyOfProfileUUID(i.uuid))}>
                     {
                         venues.map(i =>
                             <MarketplaceProfileView profile={i} setSelectedProfile={setSelectedProfile} key={i.uuid} />
