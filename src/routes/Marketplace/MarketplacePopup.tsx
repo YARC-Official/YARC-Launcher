@@ -8,11 +8,13 @@ import { ApplicationMetadata, Profile, SetlistMetadata } from "@app/profiles/typ
 import ProfileIcon from "@app/components/ProfileIcon";
 import Button, { ButtonColor } from "@app/components/Button";
 import ScreenshotSection from "@app/components/ScreenshotSection";
-import { useNavigate } from "react-router-dom";
 import { useState } from "react";
 import Setlist from "@app/components/Setlist";
 import Box from "@app/components/Box";
 import { millisToDisplayLength } from "@app/utils/timeFormat";
+import { getPathForProfile } from "@app/profiles/utils";
+import { downloadAndInstall } from "@app/profiles/actions";
+import { useDirectories } from "@app/profiles/directories";
 
 interface Props {
     marketplaceProfile?: MarketplaceProfile,
@@ -21,6 +23,7 @@ interface Props {
 
 const MarketplacePopup: React.FC<Props> = ({ marketplaceProfile, setSelectedProfile }: Props) => {
     const profiles = useProfileStore();
+    const directories = useDirectories();
     const profileQuery = useQuery({
         enabled: marketplaceProfile !== undefined,
         queryKey: ["Profile", marketplaceProfile?.uuid],
@@ -29,7 +32,6 @@ const MarketplacePopup: React.FC<Props> = ({ marketplaceProfile, setSelectedProf
     });
 
     const [loading, setLoading] = useState<boolean>(false);
-    const navigate = useNavigate();
 
     if (marketplaceProfile === undefined || profileQuery.isLoading) {
         return <></>;
@@ -53,11 +55,15 @@ const MarketplacePopup: React.FC<Props> = ({ marketplaceProfile, setSelectedProf
 
         setLoading(true);
         const uuid = await profiles.activateProfile(marketplaceProfile.url);
-        setSelectedProfile(undefined);
-
-        if (uuid !== undefined) {
-            navigate(`/app-profile/${uuid}`);
+        if (uuid && directories.importantDirs) {
+            const activeProfile = profiles.getProfileByUUID(uuid);
+            if (activeProfile) {
+                const path = await getPathForProfile(directories, activeProfile);
+                await downloadAndInstall(activeProfile, path);
+            }
         }
+        setLoading(false);
+        setSelectedProfile(undefined);
     };
 
     let button;

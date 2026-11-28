@@ -106,6 +106,9 @@ function Settings() {
             <span>
                 OS: {launcherInfo?.os}
             </span>
+            <span>
+                Edition: HardriveTech.net
+            </span>
         </Box>
     </main>;
 }

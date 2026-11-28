@@ -27,6 +27,7 @@ directories = "5.0.1"
 sevenz-rust = { version = "0.6.0", features = ["aes256"] }
 minisign = "0.7.6"
 opener = { version = "0.7.1", features = ["reveal"] }
+openssl-sys = { version = "0.9.103", features = ["vendored"] }
 async-trait = "0.1.74"
 clap = { version = "4.5.13", features = ["derive"] }
 lazy_static = "1.5.0"
