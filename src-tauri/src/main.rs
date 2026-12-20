@@ -232,6 +232,67 @@ fn remove_staged_temp_files(staged: &[(PathBuf, String)]) {
     }
 }
 
+/// Downloads one release file into the temp folder and verifies its
+/// signature when one is provided, returning the temp path and file type
+/// to stage. On failure the file's own temp files are removed and the
+/// error returned; temp files staged by earlier calls are the caller's
+/// to clean up.
+async fn stage_release_file(
+    handle: Option<&AppHandle>,
+    uuid: &str,
+    temp_path: &str,
+    staged_index: usize,
+    file: &ReleaseContentFile,
+    file_index: usize,
+    file_count: u64,
+) -> Result<(PathBuf, String), String> {
+    let mut temp_file = PathBuf::from(temp_path);
+    temp_file.push(format!("{}-{}.temp", uuid, staged_index));
+    let mut sig_file = PathBuf::from(temp_path);
+    sig_file.push(format!("{}-{}.temp_sig", uuid, staged_index));
+    let _ = fs::remove_file(&temp_file);
+    let _ = fs::remove_file(&sig_file);
+
+    let download_and_verify = async {
+        download(handle, &file.url, &temp_file, file_count, file_index as u64).await?;
+
+        // Verify (if signature is provided)
+        if let Some(sig_url) = &file.sig_url {
+            emit_progress(handle, "verifying", (file_index + 1) as u64, file_count);
+
+            // Download sig file (don't pass app so it doesn't emit an update)
+            download(None, sig_url, &sig_file, 0, 0).await?;
+
+            // Convert public key
+            let pk_box = PublicKeyBox::from_string(YARG_PUB_KEY).unwrap();
+            let pk = pk_box.into_public_key().unwrap();
+
+            // Create the signature box
+            let sig_box = SignatureBox::from_file(&sig_file).map_err(|e| {
+                format!("Invalid signature file! Try reinstalling. If it keeps failing, let us know ASAP!\n{:?}", e)
+            })?;
+
+            // Verify
+            let zip_file = File::open(&temp_file).map_err(|e| {
+                format!("Failed to open zip while verifying.\n{:?}", e)
+            })?;
+            minisign::verify(&pk, &sig_box, zip_file, true, false, false).map_err(|_| {
+                "Failed to verify downloaded zip file! Try reinstalling. If it keeps failing, let us know ASAP!".to_string()
+            })?;
+        }
+
+        Ok::<(), String>(())
+    };
+
+    if let Err(e) = download_and_verify.await {
+        let _ = fs::remove_file(&temp_file);
+        let _ = fs::remove_file(&sig_file);
+        return Err(e);
+    }
+
+    Ok((temp_file, file.file_type.clone()))
+}
+
 async fn download_and_install_inner(
     handle: Option<&AppHandle>,
     profile_path: &str,
@@ -254,73 +315,13 @@ async fn download_and_install_inner(
 
         let file_count = c.files.len() as u64;
         for (index, file) in c.files.iter().enumerate() {
-            let staged_index = staged.len();
-            let mut temp_file = PathBuf::from(temp_path);
-            temp_file.push(format!("{}-{}.temp", uuid, staged_index));
-            let mut sig_file = PathBuf::from(temp_path);
-            sig_file.push(format!("{}-{}.temp_sig", uuid, staged_index));
-            let _ = fs::remove_file(&temp_file);
-            let _ = fs::remove_file(&sig_file);
-
-            let cleanup = |staged: &Vec<(PathBuf, String)>, temp_file: &PathBuf, sig_file: &PathBuf| {
-                remove_staged_temp_files(staged);
-                let _ = fs::remove_file(temp_file);
-                let _ = fs::remove_file(sig_file);
-            };
-
-            if let Err(e) = download(
-                handle,
-                &file.url,
-                &temp_file,
-                file_count,
-                index as u64,
-            )
-            .await
-            {
-                cleanup(&staged, &temp_file, &sig_file);
-                return Err(e);
-            }
-
-            let payload_current = (index + 1) as u64;
-
-            // Verify (if signature is provided)
-            if let Some(sig_url) = &file.sig_url {
-                emit_progress(handle, "verifying", payload_current, file_count);
-
-                // Download sig file (don't pass app so it doesn't emit an update)
-                if let Err(e) = download(None, sig_url, &sig_file, 0, 0).await {
-                    cleanup(&staged, &temp_file, &sig_file);
+            match stage_release_file(handle, uuid, temp_path, staged.len(), file, index, file_count).await {
+                Ok(staged_file) => staged.push(staged_file),
+                Err(e) => {
+                    remove_staged_temp_files(&staged);
                     return Err(e);
                 }
-
-                // Convert public key
-                let pk_box = PublicKeyBox::from_string(YARG_PUB_KEY).unwrap();
-                let pk = pk_box.into_public_key().unwrap();
-
-                // Create the signature box
-                let sig_box = match SignatureBox::from_file(&sig_file) {
-                    Ok(sig_box) => sig_box,
-                    Err(e) => {
-                        cleanup(&staged, &temp_file, &sig_file);
-                        return Err(format!("Invalid signature file! Try reinstalling. If it keeps failing, let us know ASAP!\n{:?}", e));
-                    }
-                };
-
-                // Verify
-                let zip_file = match File::open(&temp_file) {
-                    Ok(zip_file) => zip_file,
-                    Err(e) => {
-                        cleanup(&staged, &temp_file, &sig_file);
-                        return Err(format!("Failed to open zip while verifying.\n{:?}", e));
-                    }
-                };
-                if let Err(_) = minisign::verify(&pk, &sig_box, zip_file, true, false, false) {
-                    cleanup(&staged, &temp_file, &sig_file);
-                    return Err("Failed to verify downloaded zip file! Try reinstalling. If it keeps failing, let us know ASAP!".to_string());
-                }
             }
-
-            staged.push((temp_file, file.file_type.clone()));
         }
     }
 

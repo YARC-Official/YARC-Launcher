@@ -66,6 +66,29 @@ fn reset_download_file(
     Ok(())
 }
 
+/// Reads a "Content-Range: bytes <start>-<end>/<total>" header from a 206
+/// response, returning the range start and the full file size the server sent.
+fn partial_content_range(headers: &reqwest::header::HeaderMap) -> (Option<u64>, Option<u64>) {
+    let Some(value) = headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim())
+    else {
+        return (None, None);
+    };
+
+    let start = value
+        .strip_prefix("bytes ")
+        .and_then(|v| v.split('-').next())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let total = value
+        .rsplit('/')
+        .next()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+
+    (start, total)
+}
+
 pub async fn download(
     app_handle: Option<&AppHandle>,
     url: &str,
@@ -110,29 +133,13 @@ pub async fn download(
         }
 
         if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-            // Parse "Content-Range: bytes <start>-<end>/<total>"
-            let content_range = response
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.trim().to_string());
-            let range_start = content_range.as_deref().and_then(|v| {
-                v.strip_prefix("bytes ")
-                    .and_then(|v| v.split('-').next())
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-            });
-            let range_total = content_range
-                .as_deref()
-                .and_then(|v| v.rsplit('/').next())
-                .and_then(|v| v.trim().parse::<u64>().ok());
+            let (range_start, range_total) = partial_content_range(response.headers());
 
-            if let Some(start) = range_start {
-                if start != current_downloaded {
-                    // The body doesn't continue where our partial file ends,
-                    // so appending it would corrupt the file. Restart instead.
-                    reset_download_file(&mut file, &mut current_downloaded, &mut last_resume_point)?;
-                    continue 'retry;
-                }
+            if range_start.is_some_and(|start| start != current_downloaded) {
+                // The body doesn't continue where our partial file ends,
+                // so appending it would corrupt the file. Restart instead.
+                reset_download_file(&mut file, &mut current_downloaded, &mut last_resume_point)?;
+                continue 'retry;
             }
 
             expected_total = range_total
@@ -141,7 +148,8 @@ pub async fn download(
         } else if let Some(len) = response.content_length() {
             expected_total = Some(len);
         }
-        let total_size = expected_total.unwrap_or(0);
+        // The progress payload reports 0 when no size is known (chunked responses)
+        let reported_total = expected_total.unwrap_or(0);
 
         let mut stream = response.bytes_stream();
 
@@ -157,7 +165,8 @@ pub async fn download(
                         break;
                     }
                     // As long as it's making progress we'll keep trying
-                    if last_resume_point < current_downloaded {
+                    let made_progress_since_resume = current_downloaded > last_resume_point;
+                    if made_progress_since_resume {
                         warn!("Error while downloading file.({e:?}) downloading file, retrying from {current_downloaded}");
                         last_resume_point = current_downloaded;
                         continue 'retry;
@@ -171,8 +180,8 @@ pub async fn download(
 
             // Cap the downloaded at the total size (when the server reported one)
             current_downloaded += chunk.len() as u64;
-            if expected_total.is_some() && current_downloaded > total_size {
-                current_downloaded = total_size;
+            if let Some(total) = expected_total {
+                current_downloaded = current_downloaded.min(total);
             }
 
             // Emitting too often could cause crashes, so buffer it to the buffer rate
@@ -182,8 +191,8 @@ pub async fn download(
                         "progress_info",
                         ProgressPayload {
                             state: "downloading".to_string(),
-                            current: current_downloaded + (total_size * file_index),
-                            total: total_size * file_count,
+                            current: current_downloaded + (reported_total * file_index),
+                            total: reported_total * file_count,
                         },
                     );
 
@@ -195,7 +204,8 @@ pub async fn download(
         // A stream that ended early with bytes still missing is not a success
         if let Some(total) = expected_total {
             if current_downloaded < total {
-                if last_resume_point < current_downloaded {
+                let made_progress_since_resume = current_downloaded > last_resume_point;
+                if made_progress_since_resume {
                     warn!("Download ended early at {current_downloaded} of {total} bytes, retrying from {current_downloaded}");
                     last_resume_point = current_downloaded;
                     continue 'retry;
