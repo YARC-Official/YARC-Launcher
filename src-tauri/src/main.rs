@@ -256,23 +256,19 @@ async fn stage_release_file(
     let download_and_verify = async {
         download(handle, &file.url, &temp_file, file_count, file_index as u64).await?;
 
-        // Verify (if signature is provided)
         if let Some(sig_url) = &file.sig_url {
             emit_progress(handle, "verifying", (file_index + 1) as u64, file_count);
 
             // Download sig file (don't pass app so it doesn't emit an update)
             download(None, sig_url, &sig_file, 0, 0).await?;
 
-            // Convert public key
             let pk_box = PublicKeyBox::from_string(YARG_PUB_KEY).unwrap();
             let pk = pk_box.into_public_key().unwrap();
 
-            // Create the signature box
             let sig_box = SignatureBox::from_file(&sig_file).map_err(|e| {
                 format!("Invalid signature file! Try reinstalling. If it keeps failing, let us know ASAP!\n{:?}", e)
             })?;
 
-            // Verify
             let zip_file = File::open(&temp_file).map_err(|e| {
                 format!("Failed to open zip while verifying.\n{:?}", e)
             })?;
@@ -308,7 +304,6 @@ async fn download_and_install_inner(
     let mut staged: Vec<(PathBuf, String)> = Vec::new();
 
     for c in content {
-        // Skip release content that is not for this OS
         if !c.platforms.contains(&current_os) {
             continue;
         }
@@ -332,7 +327,6 @@ async fn download_and_install_inner(
         ));
     }
 
-    // Extract everything into a staging folder next to the install folder.
     let mut staging_path = PathBuf::from(profile_path);
     staging_path.push("installation.staging");
     if let Err(e) = clear_folder(&staging_path) {

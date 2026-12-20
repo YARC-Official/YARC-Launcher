@@ -96,7 +96,6 @@ pub async fn download(
     file_count: u64,
     file_index: u64,
 ) -> Result<(), String> {
-    // Create the file to download into
     let mut file = BufWriter::new(File::create(output_path).map_err(|e| {
         format!(
             "Failed to create file `{}`.\n{:?}",
@@ -155,7 +154,6 @@ pub async fn download(
 
         let mut emit_timer = Instant::now();
 
-        // Download into the file
         while let Some(item) = stream.next().await {
             let chunk = match item {
                 Ok(chunk) => chunk,
@@ -178,7 +176,6 @@ pub async fn download(
             file.write_all(&chunk)
                 .map_err(|e| format!("Error while writing to file.\n{:?}", e))?;
 
-            // Cap the downloaded at the total size (when the server reported one)
             current_downloaded += chunk.len() as u64;
             if let Some(total) = expected_total {
                 current_downloaded = current_downloaded.min(total);
@@ -217,7 +214,6 @@ pub async fn download(
             }
         }
 
-        // Done!
         break;
     }
 
