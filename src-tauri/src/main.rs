@@ -232,10 +232,8 @@ fn remove_staged_temp_files(staged: &[(PathBuf, String)]) {
     }
 }
 
-/// Downloads one release file into the temp folder and verifies its
-/// signature when one is provided, returning the temp path and file type
-/// to stage. On failure the file's own temp files are removed and the
-/// error returned; temp files staged by earlier calls are the caller's
+/// On failure the file's own temp files are removed and the error
+/// returned; temp files staged by earlier calls are the caller's
 /// to clean up.
 async fn stage_release_file(
     handle: Option<&AppHandle>,

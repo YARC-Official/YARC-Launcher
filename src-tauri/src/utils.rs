@@ -453,7 +453,6 @@ mod tests {
                 resp.extend_from_slice(&body[..40]);
                 return resp;
             }
-            // Ignore Range entirely: always send the full body with 200.
             let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec();
             resp.extend_from_slice(&body);
             resp
