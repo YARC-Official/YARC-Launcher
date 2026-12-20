@@ -28,7 +28,8 @@ function Queue() {
 
     function getProgressValue() {
         if (payload?.state === "downloading") {
-            return payload.current / payload.total * 100.0;
+            // total is 0 when the server doesn't report the file size up front
+            return payload.total > 0 ? payload.current / payload.total * 100.0 : 0;
         } else {
             return 100;
         }

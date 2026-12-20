@@ -212,6 +212,179 @@ async fn download_and_install_msvc(
 
 // when i was getting disk space in rust i used "free_space" from the fs2 crate because it takes a path and works out what drive that would be
 
+fn emit_progress(handle: Option<&AppHandle>, state: &str, current: u64, total: u64) {
+    if let Some(handle) = handle {
+        let _ = handle.emit(
+            "progress_info",
+            ProgressPayload {
+                state: state.to_string(),
+                current,
+                total,
+            },
+        );
+    }
+}
+
+fn remove_staged_temp_files(staged: &[(PathBuf, String)]) {
+    for (path, _) in staged {
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(path.with_extension("temp_sig"));
+    }
+}
+
+async fn download_and_install_inner(
+    handle: Option<&AppHandle>,
+    profile_path: &str,
+    uuid: &str,
+    tag: &str,
+    temp_path: &str,
+    content: Vec<ReleaseContent>,
+) -> Result<(), String> {
+    // Download and verify every file into temp first. The existing install
+    // is only touched once everything is ready to be extracted, so a
+    // failed download or verification leaves the previous install intact.
+    let current_os = std::env::consts::OS.to_string();
+    let mut staged: Vec<(PathBuf, String)> = Vec::new();
+
+    for c in content {
+        // Skip release content that is not for this OS
+        if !c.platforms.contains(&current_os) {
+            continue;
+        }
+
+        let file_count = c.files.len() as u64;
+        for (index, file) in c.files.iter().enumerate() {
+            let staged_index = staged.len();
+            let mut temp_file = PathBuf::from(temp_path);
+            temp_file.push(format!("{}-{}.temp", uuid, staged_index));
+            let mut sig_file = PathBuf::from(temp_path);
+            sig_file.push(format!("{}-{}.temp_sig", uuid, staged_index));
+            let _ = fs::remove_file(&temp_file);
+            let _ = fs::remove_file(&sig_file);
+
+            let cleanup = |staged: &Vec<(PathBuf, String)>, temp_file: &PathBuf, sig_file: &PathBuf| {
+                remove_staged_temp_files(staged);
+                let _ = fs::remove_file(temp_file);
+                let _ = fs::remove_file(sig_file);
+            };
+
+            if let Err(e) = download(
+                handle,
+                &file.url,
+                &temp_file,
+                file_count,
+                index as u64,
+            )
+            .await
+            {
+                cleanup(&staged, &temp_file, &sig_file);
+                return Err(e);
+            }
+
+            let payload_current = (index + 1) as u64;
+
+            // Verify (if signature is provided)
+            if let Some(sig_url) = &file.sig_url {
+                emit_progress(handle, "verifying", payload_current, file_count);
+
+                // Download sig file (don't pass app so it doesn't emit an update)
+                if let Err(e) = download(None, sig_url, &sig_file, 0, 0).await {
+                    cleanup(&staged, &temp_file, &sig_file);
+                    return Err(e);
+                }
+
+                // Convert public key
+                let pk_box = PublicKeyBox::from_string(YARG_PUB_KEY).unwrap();
+                let pk = pk_box.into_public_key().unwrap();
+
+                // Create the signature box
+                let sig_box = match SignatureBox::from_file(&sig_file) {
+                    Ok(sig_box) => sig_box,
+                    Err(e) => {
+                        cleanup(&staged, &temp_file, &sig_file);
+                        return Err(format!("Invalid signature file! Try reinstalling. If it keeps failing, let us know ASAP!\n{:?}", e));
+                    }
+                };
+
+                // Verify
+                let zip_file = match File::open(&temp_file) {
+                    Ok(zip_file) => zip_file,
+                    Err(e) => {
+                        cleanup(&staged, &temp_file, &sig_file);
+                        return Err(format!("Failed to open zip while verifying.\n{:?}", e));
+                    }
+                };
+                if let Err(_) = minisign::verify(&pk, &sig_box, zip_file, true, false, false) {
+                    cleanup(&staged, &temp_file, &sig_file);
+                    return Err("Failed to verify downloaded zip file! Try reinstalling. If it keeps failing, let us know ASAP!".to_string());
+                }
+            }
+
+            staged.push((temp_file, file.file_type.clone()));
+        }
+    }
+
+    if staged.is_empty() {
+        return Err(format!(
+            "No downloadable content found for this platform (`{}`).",
+            current_os
+        ));
+    }
+
+    // Extract everything into a staging folder next to the install folder.
+    let mut staging_path = PathBuf::from(profile_path);
+    staging_path.push("installation.staging");
+    if let Err(e) = clear_folder(&staging_path) {
+        remove_staged_temp_files(&staged);
+        return Err(e);
+    }
+
+    for (index, (temp_file, file_type)) in staged.iter().enumerate() {
+        emit_progress(handle, "installing", (index + 1) as u64, staged.len() as u64);
+
+        let result = if file_type == "zip" {
+            extract(temp_file, &staging_path)
+        } else if file_type == "7z" {
+            extract_7z(temp_file, &staging_path)
+        } else if file_type == "encrypted" {
+            extract_encrypted(temp_file, &staging_path)
+        } else {
+            Err("Unhandled release file type.".to_string())
+        };
+
+        if let Err(e) = result {
+            let _ = fs::remove_dir_all(&staging_path);
+            remove_staged_temp_files(&staged);
+            return Err(e);
+        }
+    }
+
+    // Everything extracted cleanly, so swap the staging folder into place
+    // and only then mark this version as installed.
+    let mut install_path = PathBuf::from(profile_path);
+    install_path.push("installation");
+    if install_path.exists() {
+        if let Err(e) = fs::remove_dir_all(&install_path) {
+            let _ = fs::remove_dir_all(&staging_path);
+            remove_staged_temp_files(&staged);
+            return Err(format!("Failed to remove old installation.\n{:?}", e));
+        }
+    }
+    if let Err(e) = fs::rename(&staging_path, &install_path) {
+        let _ = fs::remove_dir_all(&staging_path);
+        remove_staged_temp_files(&staged);
+        return Err(format!("Failed to move new installation into place.\n{:?}", e));
+    }
+
+    remove_staged_temp_files(&staged);
+
+    let mut tag_file = PathBuf::from(profile_path);
+    tag_file.push("tag.txt");
+    fs::write(&tag_file, tag).map_err(|e| format!("Failed to write tag file.\n{:?}", e))?;
+
+    Ok(())
+}
+
 #[tauri::command(async)]
 async fn download_and_install_profile(
     handle: AppHandle,
@@ -221,105 +394,15 @@ async fn download_and_install_profile(
     temp_path: String,
     content: Vec<ReleaseContent>,
 ) -> Result<(), String> {
-    let mut temp_file = PathBuf::from(&temp_path);
-    temp_file.push(format!("{}.temp", uuid));
-    let _ = fs::remove_file(&temp_file);
-
-    let mut sig_file = PathBuf::from(&temp_path);
-    sig_file.push(format!("{}.temp_sig", uuid));
-    let _ = fs::remove_file(&sig_file);
-
-    let mut install_path = PathBuf::from(&profile_path);
-    install_path.push("installation");
-    clear_folder(&install_path)?;
-
-    // Download and install all content
-    let current_os = std::env::consts::OS.to_string();
-    for c in content {
-        // Skip release content that is not for this OS
-        if !c.platforms.contains(&current_os) {
-            continue;
-        }
-
-        let file_count = c.files.len() as u64;
-        for (index, file) in c.files.iter().enumerate() {
-            // Download
-
-            download(
-                Some(&handle),
-                &file.url,
-                &temp_file,
-                file_count,
-                index as u64,
-            )
-            .await?;
-
-            let payload_current = (index + 1) as u64;
-
-            // Verify (if signature is provided)
-
-            if let Some(sig_url) = &file.sig_url {
-                // Emit the verification
-                let _ = &handle.emit(
-                    "progress_info",
-                    ProgressPayload {
-                        state: "verifying".to_string(),
-                        current: payload_current,
-                        total: file_count,
-                    },
-                );
-
-                // Download sig file (don't pass app so it doesn't emit an update)
-                download(None, sig_url, &sig_file, 0, 0).await?;
-
-                // Convert public key
-                let pk_box = PublicKeyBox::from_string(YARG_PUB_KEY).unwrap();
-                let pk = pk_box.into_public_key().unwrap();
-
-                // Create the signature box
-                let sig_box = SignatureBox::from_file(&sig_file)
-                    .map_err(|e| format!("Invalid signature file! Try reinstalling. If it keeps failing, let us know ASAP!\n{:?}", e))?;
-
-                // Verify
-                let zip_file = File::open(&temp_file)
-                    .map_err(|e| format!("Failed to open zip while verifying.\n{:?}", e))?;
-                minisign::verify(&pk, &sig_box, zip_file, true, false, false)
-                    .map_err(|_| "Failed to verify downloaded zip file! Try reinstalling. If it keeps failing, let us know ASAP!")?;
-            }
-
-            // Extract/install
-
-            let _ = handle.emit(
-                "progress_info",
-                ProgressPayload {
-                    state: "installing".to_string(),
-                    current: payload_current,
-                    total: file_count,
-                },
-            );
-
-            if file.file_type == "zip" {
-                extract(&temp_file, &install_path)?;
-            } else if file.file_type == "7z" {
-                extract_7z(&temp_file, &install_path)?;
-            } else if file.file_type == "encrypted" {
-                extract_encrypted(&temp_file, &install_path)?;
-            } else {
-                return Err("Unhandled release file type.".to_string());
-            }
-
-            // Clean up
-
-            let _ = fs::remove_file(&temp_file);
-            let _ = fs::remove_file(&sig_file);
-        }
-    }
-
-    let mut tag_file = PathBuf::from(&profile_path);
-    tag_file.push("tag.txt");
-    fs::write(&tag_file, tag).map_err(|e| format!("Failed to write tag file.\n{:?}", e))?;
-
-    Ok(())
+    download_and_install_inner(
+        Some(&handle),
+        &profile_path,
+        &uuid,
+        &tag,
+        &temp_path,
+        content,
+    )
+    .await
 }
 
 #[tauri::command(async)]
@@ -475,8 +558,232 @@ fn main() {
 
 #[cfg(test)]
 mod t {
+    use crate::types::{ReleaseContent, ReleaseContentFile};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
     #[test]
     fn test_msvcp_installed() {
         println!("{}", super::is_msvcp_install_required());
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    // Minimal stored (uncompressed) zip holding one file
+    fn make_stored_zip(name: &str, data: &[u8]) -> Vec<u8> {
+        let crc = crc32(data);
+        let mut zip = Vec::new();
+        let push16 = |zip: &mut Vec<u8>, v: u16| zip.extend_from_slice(&v.to_le_bytes());
+        let push32 = |zip: &mut Vec<u8>, v: u32| zip.extend_from_slice(&v.to_le_bytes());
+
+        push32(&mut zip, 0x0403_4b50);
+        push16(&mut zip, 20);
+        push16(&mut zip, 0);
+        push16(&mut zip, 0);
+        push16(&mut zip, 0);
+        push16(&mut zip, 0);
+        push32(&mut zip, crc);
+        push32(&mut zip, data.len() as u32);
+        push32(&mut zip, data.len() as u32);
+        push16(&mut zip, name.len() as u16);
+        push16(&mut zip, 0);
+        zip.extend_from_slice(name.as_bytes());
+        zip.extend_from_slice(data);
+
+        let cd_offset = zip.len() as u32;
+        push32(&mut zip, 0x0201_4b50);
+        push16(&mut zip, 20);
+        push16(&mut zip, 20);
+        push16(&mut zip, 0);
+        push16(&mut zip, 0);
+        push16(&mut zip, 0);
+        push16(&mut zip, 0);
+        push32(&mut zip, crc);
+        push32(&mut zip, data.len() as u32);
+        push32(&mut zip, data.len() as u32);
+        push16(&mut zip, name.len() as u16);
+        push16(&mut zip, 0);
+        push16(&mut zip, 0);
+        push16(&mut zip, 0);
+        push16(&mut zip, 0);
+        push32(&mut zip, 0);
+        push32(&mut zip, 0);
+        zip.extend_from_slice(name.as_bytes());
+        let cd_size = zip.len() as u32 - cd_offset;
+
+        push32(&mut zip, 0x0605_4b50);
+        push16(&mut zip, 0);
+        push16(&mut zip, 0);
+        push16(&mut zip, 1);
+        push16(&mut zip, 1);
+        push32(&mut zip, cd_size);
+        push32(&mut zip, cd_offset);
+        push16(&mut zip, 0);
+        zip
+    }
+
+    fn start_body_server(body: Vec<u8>, status: &str) -> String {
+        let status = status.to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..16 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let status_owned = status.to_string();
+                let mut resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    status_owned,
+                    body.len()
+                )
+                .into_bytes();
+                resp.extend_from_slice(&body);
+                let _ = stream.write_all(&resp);
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        format!("http://127.0.0.1:{port}/file.bin")
+    }
+
+    struct TestProfile {
+        root: PathBuf,
+        profile_path: String,
+        temp_path: String,
+    }
+
+    impl TestProfile {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("yarc-bughunt-main-{}-{}", std::process::id(), name));
+            let _ = std::fs::remove_dir_all(&root);
+            let profile = root.join("profile");
+            let installation = profile.join("installation");
+            std::fs::create_dir_all(&installation).unwrap();
+            std::fs::write(installation.join("old.txt"), "old contents").unwrap();
+            std::fs::write(profile.join("tag.txt"), "v1").unwrap();
+            let temp = root.join("temp");
+            std::fs::create_dir_all(&temp).unwrap();
+            TestProfile {
+                root,
+                profile_path: profile.to_string_lossy().to_string(),
+                temp_path: temp.to_string_lossy().to_string(),
+            }
+        }
+
+        fn assert_old_install_intact(&self) {
+            let installation = PathBuf::from(&self.profile_path).join("installation");
+            assert_eq!(
+                std::fs::read(installation.join("old.txt")).unwrap(),
+                b"old contents"
+            );
+            assert_eq!(
+                std::fs::read_to_string(PathBuf::from(&self.profile_path).join("tag.txt")).unwrap(),
+                "v1"
+            );
+        }
+    }
+
+    impl Drop for TestProfile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn content_for(url: String, platform: &str) -> Vec<ReleaseContent> {
+        vec![ReleaseContent {
+            platforms: vec![platform.to_string()],
+            files: vec![ReleaseContentFile {
+                url,
+                sig_url: None,
+                file_type: "zip".to_string(),
+            }],
+        }]
+    }
+
+    fn run_inner(tp: &TestProfile, tag: &str, content: Vec<ReleaseContent>) -> Result<(), String> {
+        tauri::async_runtime::block_on(async move {
+            super::download_and_install_inner(
+                None,
+                &tp.profile_path,
+                "test-uuid",
+                tag,
+                &tp.temp_path,
+                content,
+            )
+            .await
+        })
+    }
+
+    #[test]
+    fn install_without_platform_content_fails_and_preserves_old_install() {
+        let tp = TestProfile::new("noplatform");
+        let other_os = if cfg!(windows) { "linux" } else { "windows" };
+        let result = run_inner(
+            &tp,
+            "v2",
+            content_for("http://127.0.0.1:1/file.zip".to_string(), other_os),
+        );
+        assert!(result.is_err(), "install with no matching platform content must fail");
+        tp.assert_old_install_intact();
+    }
+
+    #[test]
+    fn failed_download_preserves_old_install() {
+        let tp = TestProfile::new("download404");
+        let url = start_body_server(b"not found".to_vec(), "404 Not Found");
+        let result = run_inner(&tp, "v2", content_for(url, std::env::consts::OS));
+        assert!(result.is_err(), "404 download must fail");
+        tp.assert_old_install_intact();
+    }
+
+    #[test]
+    fn corrupt_zip_preserves_old_install() {
+        let tp = TestProfile::new("corruptzip");
+        let url = start_body_server(b"this is not a zip file".to_vec(), "200 OK");
+        let result = run_inner(&tp, "v2", content_for(url, std::env::consts::OS));
+        assert!(result.is_err(), "corrupt zip must fail to install");
+        tp.assert_old_install_intact();
+    }
+
+    #[test]
+    fn successful_zip_install_replaces_old_install_and_writes_tag() {
+        let tp = TestProfile::new("goodzip");
+        let url = start_body_server(make_stored_zip("hello.txt", b"hi there"), "200 OK");
+        let result = run_inner(&tp, "v2", content_for(url, std::env::consts::OS));
+        result.expect("valid zip should install");
+        let installation = PathBuf::from(&tp.profile_path).join("installation");
+        assert_eq!(
+            std::fs::read(installation.join("hello.txt")).unwrap(),
+            b"hi there"
+        );
+        assert!(!installation.join("old.txt").exists(), "old install should be replaced");
+        assert_eq!(
+            std::fs::read_to_string(PathBuf::from(&tp.profile_path).join("tag.txt")).unwrap(),
+            "v2"
+        );
     }
 }

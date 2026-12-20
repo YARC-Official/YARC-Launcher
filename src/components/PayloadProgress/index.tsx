@@ -33,11 +33,16 @@ interface ProgressProps {
 }
 
 const ProgressDownloading: React.FC<ProgressProps> = ({ payload, fullMode }: ProgressProps) => {
+    // total is 0 when the server doesn't report the file size up front
+    const percentage = payload.total > 0
+        ? `${((payload.current / payload.total) * 100).toFixed(0)}%`
+        : undefined;
+
     return <span>
         {fullMode &&
             "Downloading "
         }
-        {((payload?.current / payload?.total) * 100).toFixed(0)}%
+        {percentage ?? (fullMode ? undefined : "Downloading")}
     </span>;
 };
 
