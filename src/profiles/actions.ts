@@ -37,10 +37,8 @@ export const uninstall = async (profile: ActiveProfile, profilePath: string, onF
 
 const LAUNCH_ARGUMENT_TOKEN = /(?<backslashes>\\*)"|(?<separator>[ \t]+)|[^ \t"\\]+|\\+/g;
 
-/** Splits like a Windows command line: `\"` is a literal quote, and `\\` before a quote is one backslash. */
 function parseLaunchArguments(input: string): string[] {
     const launchArguments: string[] = [];
-    // Undefined between arguments, since an argument can be an empty string ("")
     let current: string | undefined;
     let insideQuotes = false;
 
@@ -78,7 +76,6 @@ function parseLaunchArguments(input: string): string[] {
 }
 
 function buildLaunchArguments(launchOptions: LaunchOptions, activeProfile: ActiveProfile, isOffline: boolean): string[] {
-    // The server JSON is not validated, so the list may be missing
     const launchArguments = Array.isArray(launchOptions.arguments) ? [...launchOptions.arguments] : [];
 
     const graphicsArgument = getApiLaunchArgument(activeProfile.graphicsApi);
@@ -98,7 +95,6 @@ function buildLaunchArguments(launchOptions: LaunchOptions, activeProfile: Activ
     return launchArguments;
 }
 
-/** Launches the profile and records when it was played. Returns whether the launch succeeded. */
 export const launch = async (activeProfile: ActiveProfile, profilePath: string): Promise<boolean> => {
     if (activeProfile.profile.type !== "application") {
         showErrorDialog(`Cannot launch profile of type "${activeProfile.profile.type}"!`);

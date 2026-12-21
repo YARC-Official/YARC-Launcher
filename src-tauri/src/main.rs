@@ -127,7 +127,6 @@ fn is_dir_empty(path: String) -> bool {
 
 #[tauri::command(async)]
 fn is_connected_to_internet() -> bool {
-    // Checked at the same time, so a network that blocks one address still answers quickly.
     let (sender, results) = mpsc::channel();
     for addr in CONNECTIVITY_CHECK_ADDRS {
         let sender = sender.clone();
@@ -358,7 +357,6 @@ fn uninstall_profile(profile_path: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolves the server-supplied `exec_path`, or `None` if it leaves `install_dir`.
 fn resolve_executable_path(install_dir: &Path, exec_path: &str) -> Option<PathBuf> {
     let mut parts: Vec<&OsStr> = Vec::new();
     for component in Path::new(exec_path).components() {
@@ -379,7 +377,6 @@ fn resolve_executable_path(install_dir: &Path, exec_path: &str) -> Option<PathBu
     let mut resolved = install_dir.to_path_buf();
     resolved.extend(parts);
 
-    // On Windows, appending a part like `C:foo` replaces the whole path instead of extending it.
     let left_install_dir = !resolved.starts_with(install_dir);
     if left_install_dir || links_outside(install_dir, &resolved) {
         return None;
@@ -388,7 +385,6 @@ fn resolve_executable_path(install_dir: &Path, exec_path: &str) -> Option<PathBu
     Some(resolved)
 }
 
-/// Whether symlinks make `path` point outside `dir`. A path that doesn't exist links nowhere.
 fn links_outside(dir: &Path, path: &Path) -> bool {
     match (fs::canonicalize(dir), fs::canonicalize(path)) {
         (Ok(real_dir), Ok(real_path)) => !real_path.starts_with(real_dir),
@@ -431,7 +427,6 @@ fn open_macos_app(executable: &Path, arguments: &[String]) -> Result<(), String>
         .find(|p| p.extension().is_some_and(|ext| ext == "app"))
         .unwrap_or(executable);
 
-    // `open` exits once the app has started, and fails if the app is missing or broken.
     let output = Command::new("open")
         .arg(app_bundle)
         .arg("--args")
@@ -453,7 +448,6 @@ fn start_game(mut command: Command, failure_message: &str) -> Result<(), String>
         .spawn()
         .map_err(|e| format!("{failure_message}\n{e:?}"))?;
 
-    // Wait in the background so the finished game doesn't linger as a zombie process.
     std::thread::spawn(move || { let _ = child.wait(); });
 
     Ok(())

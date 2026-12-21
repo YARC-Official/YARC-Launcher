@@ -18,10 +18,6 @@ export const useOfflineStatus = create<OfflineStore>()((set) => ({
     }
 }));
 
-/**
- * Checks the connection right now. A check that is too slow counts as offline.
- * Leaves the store alone, since the launcher only enters or leaves offline mode on startup.
- */
 export async function isCurrentlyOffline(): Promise<boolean> {
     const connectivityCheck = invoke<boolean>("is_connected_to_internet").then(connected => !connected);
     const offlineAfterTimeout = new Promise<boolean>(resolve => {
