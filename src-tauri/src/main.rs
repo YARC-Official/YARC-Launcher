@@ -7,16 +7,17 @@ mod utils;
 use std::{
     ffi::OsStr,
     fs::{self, File},
+    net::{TcpStream, ToSocketAddrs},
     path::{Component, Path, PathBuf},
     process::Command,
-    sync::{LazyLock, Mutex},
+    sync::{mpsc, LazyLock, Mutex},
+    time::Duration,
 };
 
 use tempfile::NamedTempFile;
 use clap::Parser;
 use directories::BaseDirs;
 use minisign::{PublicKeyBox, SignatureBox};
-use online::check;
 use tauri::{AppHandle, Emitter, Manager};
 use types::*;
 use utils::*;
@@ -24,6 +25,10 @@ use utils::*;
 const YARG_PUB_KEY: &str = "untrusted comment: minisign public key C26EBBBEC4C1DB81
 RWSB28HEvrtuwvPn3pweVBodgVi/d+UH22xDsL3K8VBgeRqaIrDdTvps
 ";
+
+const CONNECTIVITY_CHECK_ADDRS: [&str; 2] =
+    ["clients3.google.com:80", "detectportal.firefox.com:80"];
+const CONNECTIVITY_CHECK_TIMEOUT: Duration = Duration::from_secs(7);
 
 static COMMAND_LINE_ARG_LAUNCH: LazyLock<Mutex<Option<String>>> =
     LazyLock::new(|| Mutex::new(None));
@@ -122,10 +127,23 @@ fn is_dir_empty(path: String) -> bool {
 
 #[tauri::command(async)]
 fn is_connected_to_internet() -> bool {
-    match check(Some(7)) {
-        Ok(()) => true,
-        Err(_) => false,
+    // Checked at the same time, so a network that blocks one address still answers quickly.
+    let (sender, results) = mpsc::channel();
+    for addr in CONNECTIVITY_CHECK_ADDRS {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(can_connect(addr));
+        });
     }
+    drop(sender);
+
+    results.into_iter().any(|connected| connected)
+}
+
+fn can_connect(addr: &str) -> bool {
+    addr.to_socket_addrs().is_ok_and(|mut resolved| {
+        resolved.any(|addr| TcpStream::connect_timeout(&addr, CONNECTIVITY_CHECK_TIMEOUT).is_ok())
+    })
 }
 
 #[tauri::command(async)]
@@ -383,7 +401,7 @@ fn links_outside(dir: &Path, path: &Path) -> bool {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn launch_profile(
     profile_path: String,
     exec_path: String,
@@ -400,21 +418,21 @@ fn launch_profile(
             .find(|p| p.extension().is_some_and(|ext| ext == "app"))
             .unwrap_or(path.as_path());
 
-        if !app_path.exists() {
-            return Err(format!(
-                "Failed to launch profile! Is the executable installed?\n{:?}",
-                app_path
-            ));
-        }
-
-        Command::new("open")
+        // `open` exits once the app has started, and fails if the app is missing or broken.
+        let output = Command::new("open")
             .arg(app_path)
             .arg("--args")
             .args(&arguments)
-            .spawn()
+            .output()
             .map_err(|e| format!(
                 "Failed to launch profile! Is the executable installed?\n{:?}", e
             ))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Failed to launch profile! Is the executable installed?\n{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
     } else if !use_obs_vkcapture {
         let mut child = Command::new(path)
             .args(arguments)

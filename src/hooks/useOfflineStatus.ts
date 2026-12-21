@@ -18,16 +18,15 @@ export const useOfflineStatus = create<OfflineStore>()((set) => ({
     }
 }));
 
-/** Re-checks the connection, keeping the last known status if the check fails or is too slow. */
-export async function refreshOfflineStatus(): Promise<boolean> {
-    const { isOffline: lastKnownOffline, setOffline } = useOfflineStatus.getState();
-
+/**
+ * Checks the connection right now. A check that is too slow counts as offline.
+ * Leaves the store alone, since the launcher only enters or leaves offline mode on startup.
+ */
+export async function isCurrentlyOffline(): Promise<boolean> {
     const connectivityCheck = invoke<boolean>("is_connected_to_internet").then(connected => !connected);
-    const lastKnownAfterTimeout = new Promise<boolean>(resolve => {
-        setTimeout(() => resolve(lastKnownOffline), CONNECTIVITY_CHECK_TIMEOUT_MS);
+    const offlineAfterTimeout = new Promise<boolean>(resolve => {
+        setTimeout(() => resolve(true), CONNECTIVITY_CHECK_TIMEOUT_MS);
     });
 
-    const isOffline = await Promise.race([connectivityCheck, lastKnownAfterTimeout]).catch(() => lastKnownOffline);
-    setOffline(isOffline);
-    return isOffline;
+    return await Promise.race([connectivityCheck, offlineAfterTimeout]);
 }
