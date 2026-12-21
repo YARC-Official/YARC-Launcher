@@ -366,7 +366,9 @@ fn resolve_executable_path(install_dir: &Path, exec_path: &str) -> Result<PathBu
     let mut resolved = install_dir.to_path_buf();
     resolved.extend(parts);
 
-    if links_outside(install_dir, &resolved) {
+    // On Windows, appending a part like `C:foo` replaces the whole path instead of extending it.
+    let left_install_dir = !resolved.starts_with(install_dir);
+    if left_install_dir || links_outside(install_dir, &resolved) {
         return Err(EXECUTABLE_OUTSIDE_INSTALL_MESSAGE.to_string());
     }
 
@@ -563,7 +565,14 @@ mod t {
             );
         }
         if cfg!(windows) {
-            for escaping in [r"C:\sentinel.exe", r"C:sentinel.exe", r"\\share\sentinel.exe"] {
+            for escaping in [
+                r"C:\sentinel.exe",
+                r"C:sentinel.exe",
+                r"\\share\sentinel.exe",
+                "./C:sentinel.exe",
+                "sub/C:sentinel.exe",
+                "sub/C:/sentinel.exe",
+            ] {
                 assert!(
                     super::resolve_executable_path(&install, escaping).is_err(),
                     "must refuse: {escaping:?}"
