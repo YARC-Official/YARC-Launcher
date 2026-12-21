@@ -52,7 +52,6 @@ pub fn clear_folder(path: &Path) -> Result<(), String> {
 fn reset_download_file(
     file: &mut BufWriter<File>,
     current_downloaded: &mut u64,
-    last_resume_point: &mut u64,
 ) -> Result<(), String> {
     file.flush()
         .map_err(|e| format!("Error while writing to file.\n{:?}", e))?;
@@ -61,8 +60,10 @@ fn reset_download_file(
         .set_len(0)
         .and_then(|_| inner.seek(SeekFrom::Start(0)))
         .map_err(|e| format!("Error while restarting download.\n{:?}", e))?;
+    // last_resume_point is deliberately left alone: the next attempt must get
+    // past it to count as progress, otherwise a server that always stops at
+    // the same byte would be retried forever.
     *current_downloaded = 0;
-    *last_resume_point = 0;
     Ok(())
 }
 
@@ -128,16 +129,17 @@ pub async fn download(
         if current_downloaded > 0 && response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             // The server ignored our Range request and is sending the full
             // body again, so restart the file instead of appending to it.
-            reset_download_file(&mut file, &mut current_downloaded, &mut last_resume_point)?;
+            reset_download_file(&mut file, &mut current_downloaded)?;
         }
 
         if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
             let (range_start, range_total) = partial_content_range(response.headers());
 
-            if range_start.is_some_and(|start| start != current_downloaded) {
-                // The body doesn't continue where our partial file ends,
-                // so appending it would corrupt the file. Restart instead.
-                reset_download_file(&mut file, &mut current_downloaded, &mut last_resume_point)?;
+            if current_downloaded > 0 && range_start != Some(current_downloaded) {
+                // The body doesn't provably continue where our partial file
+                // ends (absent/unparseable Content-Range counts as unproven),
+                // so appending it could corrupt the file. Restart instead.
+                reset_download_file(&mut file, &mut current_downloaded)?;
                 continue 'retry;
             }
 
@@ -461,5 +463,75 @@ mod tests {
         let _ = std::fs::remove_file(&out);
         run_download(&url, &out).expect("download should succeed by restarting when Range is ignored");
         assert_eq!(std::fs::read(&out).unwrap(), expected);
+    }
+
+    #[test]
+    fn short_download_from_range_ignoring_server_errors_instead_of_looping() {
+        let body: Vec<u8> = (0..100u32).map(|i| i as u8).collect();
+        // Always promises 100 bytes, sends 40, and ignores Range.
+        let (url, requests) = start_server(move |_, _| {
+            let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec();
+            resp.extend_from_slice(&body[..40]);
+            resp
+        });
+        let out = temp_out("truncignoring");
+        let _ = std::fs::remove_file(&out);
+        let result = run_download(&url, &out);
+        assert!(result.is_err(), "repeatedly truncated download must error, got Ok");
+        assert!(
+            requests.lock().unwrap().len() < 5,
+            "download must give up after a restart reaches no further than the last attempt"
+        );
+    }
+
+    #[test]
+    fn partial_content_without_content_range_restarts_instead_of_appending() {
+        let body: Vec<u8> = (0..100u32).map(|i| i as u8).collect();
+        let expected = body.clone();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (url, _) = start_server(move |_, req| {
+            let start = range_start(req);
+            if !dropped.load(Ordering::SeqCst) && start.is_none() {
+                dropped.store(true, Ordering::SeqCst);
+                let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec();
+                resp.extend_from_slice(&body[..40]);
+                return resp;
+            }
+            if start == Some(40) {
+                // 206 with the whole body again, but no Content-Range.
+                let mut resp = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec();
+                resp.extend_from_slice(&body);
+                return resp;
+            }
+            let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec();
+            resp.extend_from_slice(&body);
+            resp
+        });
+        let out = temp_out("206nocr");
+        let _ = std::fs::remove_file(&out);
+        run_download(&url, &out).expect("download should restart and succeed when a 206 has no Content-Range");
+        assert_eq!(std::fs::read(&out).unwrap(), expected);
+    }
+
+    #[test]
+    fn persistent_partial_without_content_range_errors_instead_of_looping() {
+        let body: Vec<u8> = (0..100u32).map(|i| i as u8).collect();
+        // Every resume is answered 206 without Content-Range, every fresh
+        // request truncates at the same byte.
+        let (url, requests) = start_server(move |_, req| {
+            if range_start(req).is_some_and(|s| s > 0) {
+                let mut resp = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec();
+                resp.extend_from_slice(&body);
+                return resp;
+            }
+            let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec();
+            resp.extend_from_slice(&body[..40]);
+            resp
+        });
+        let out = temp_out("206nocrpersist");
+        let _ = std::fs::remove_file(&out);
+        let result = run_download(&url, &out);
+        assert!(result.is_err(), "unprovable resume that never progresses must error, got Ok");
+        assert!(requests.lock().unwrap().len() < 5, "download must give up instead of looping");
     }
 }

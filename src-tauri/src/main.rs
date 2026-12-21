@@ -287,6 +287,31 @@ async fn stage_release_file(
     Ok((temp_file, file.file_type.clone()))
 }
 
+/// Fails before the old install is touched when the tag can never be
+/// written, so a tag-write problem cannot strand a new install in place
+/// while reporting failure.
+fn ensure_tag_file_writable(tag_file: &std::path::Path) -> Result<(), String> {
+    let tag_error = |e: std::io::Error| format!("Failed to write tag file.\n{:?}", e);
+
+    if tag_file.exists() {
+        if tag_file.is_dir() {
+            return Err(tag_error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "tag file path is a directory",
+            )));
+        }
+        // Opening for write without truncating leaves the old tag untouched.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(tag_file)
+            .map_err(tag_error)?;
+    } else if let Some(parent) = tag_file.parent() {
+        NamedTempFile::new_in(parent).map_err(tag_error)?;
+    }
+
+    Ok(())
+}
+
 async fn download_and_install_inner(
     handle: Option<&AppHandle>,
     profile_path: &str,
@@ -352,6 +377,14 @@ async fn download_and_install_inner(
         }
     }
 
+    let mut tag_file = PathBuf::from(profile_path);
+    tag_file.push("tag.txt");
+    if let Err(e) = ensure_tag_file_writable(&tag_file) {
+        let _ = fs::remove_dir_all(&staging_path);
+        remove_staged_temp_files(&staged);
+        return Err(e);
+    }
+
     // Everything extracted cleanly, so swap the staging folder into place
     // and only then mark this version as installed.
     let mut install_path = PathBuf::from(profile_path);
@@ -371,8 +404,6 @@ async fn download_and_install_inner(
 
     remove_staged_temp_files(&staged);
 
-    let mut tag_file = PathBuf::from(profile_path);
-    tag_file.push("tag.txt");
     fs::write(&tag_file, tag).map_err(|e| format!("Failed to write tag file.\n{:?}", e))?;
 
     Ok(())
@@ -778,5 +809,26 @@ mod t {
             std::fs::read_to_string(PathBuf::from(&tp.profile_path).join("tag.txt")).unwrap(),
             "v2"
         );
+    }
+
+    #[test]
+    fn unwritable_tag_fails_before_replacing_old_install() {
+        let tp = TestProfile::new("tagdir");
+        // A directory where the tag file belongs cannot be written as a file.
+        let tag_path = PathBuf::from(&tp.profile_path).join("tag.txt");
+        std::fs::remove_file(&tag_path).unwrap();
+        std::fs::create_dir(&tag_path).unwrap();
+
+        let url = start_body_server(make_stored_zip("hello.txt", b"hi there"), "200 OK");
+        let result = run_inner(&tp, "v2", content_for(url, std::env::consts::OS));
+        assert!(result.is_err(), "unwritable tag must fail the install");
+
+        let installation = PathBuf::from(&tp.profile_path).join("installation");
+        assert_eq!(
+            std::fs::read(installation.join("old.txt")).unwrap(),
+            b"old contents",
+            "old install must still be in place"
+        );
+        assert!(!installation.join("hello.txt").exists(), "new install must not be swapped in");
     }
 }
