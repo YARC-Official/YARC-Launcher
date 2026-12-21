@@ -358,27 +358,22 @@ fn uninstall_profile(profile_path: String) -> Result<(), String> {
     Ok(())
 }
 
-const EXECUTABLE_OUTSIDE_INSTALL_MESSAGE: &str =
-    "Failed to launch profile! The executable path points outside the install folder.";
-
-/// Resolves the server-supplied `exec_path`, refusing any path that leaves `install_dir`.
-fn resolve_executable_path(install_dir: &Path, exec_path: &str) -> Result<PathBuf, String> {
+/// Resolves the server-supplied `exec_path`, or `None` if it leaves `install_dir`.
+fn resolve_executable_path(install_dir: &Path, exec_path: &str) -> Option<PathBuf> {
     let mut parts: Vec<&OsStr> = Vec::new();
     for component in Path::new(exec_path).components() {
         match component {
             Component::Normal(part) => parts.push(part),
             Component::CurDir => {}
             Component::ParentDir => {
-                parts.pop().ok_or(EXECUTABLE_OUTSIDE_INSTALL_MESSAGE)?;
+                parts.pop()?;
             }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(EXECUTABLE_OUTSIDE_INSTALL_MESSAGE.to_string());
-            }
+            Component::RootDir | Component::Prefix(_) => return None,
         }
     }
 
     if parts.is_empty() {
-        return Err(EXECUTABLE_OUTSIDE_INSTALL_MESSAGE.to_string());
+        return None;
     }
 
     let mut resolved = install_dir.to_path_buf();
@@ -387,10 +382,10 @@ fn resolve_executable_path(install_dir: &Path, exec_path: &str) -> Result<PathBu
     // On Windows, appending a part like `C:foo` replaces the whole path instead of extending it.
     let left_install_dir = !resolved.starts_with(install_dir);
     if left_install_dir || links_outside(install_dir, &resolved) {
-        return Err(EXECUTABLE_OUTSIDE_INSTALL_MESSAGE.to_string());
+        return None;
     }
 
-    Ok(resolved)
+    Some(resolved)
 }
 
 /// Whether symlinks make `path` point outside `dir`. A path that doesn't exist links nowhere.
@@ -401,6 +396,8 @@ fn links_outside(dir: &Path, path: &Path) -> bool {
     }
 }
 
+const LAUNCH_FAILED_MESSAGE: &str = "Failed to launch profile! Is the executable installed?";
+
 #[tauri::command(async)]
 fn launch_profile(
     profile_path: String,
@@ -409,52 +406,55 @@ fn launch_profile(
     arguments: Vec<String>,
 ) -> Result<(), String> {
     let install_dir = Path::new(&profile_path).join("installation");
-    let path = resolve_executable_path(&install_dir, &exec_path)?;
+    let path = resolve_executable_path(&install_dir, &exec_path).ok_or(
+        "Failed to launch profile! The executable path points outside the install folder.",
+    )?;
 
     if cfg!(target_os = "macos") {
-        // Find the path to the .app bundle
-        let app_path = path
-            .ancestors()
-            .find(|p| p.extension().is_some_and(|ext| ext == "app"))
-            .unwrap_or(path.as_path());
-
-        // `open` exits once the app has started, and fails if the app is missing or broken.
-        let output = Command::new("open")
-            .arg(app_path)
-            .arg("--args")
-            .args(&arguments)
-            .output()
-            .map_err(|e| format!(
-                "Failed to launch profile! Is the executable installed?\n{:?}", e
-            ))?;
-        if !output.status.success() {
-            return Err(format!(
-                "Failed to launch profile! Is the executable installed?\n{}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-    } else if !use_obs_vkcapture {
-        let mut child = Command::new(path)
-            .args(arguments)
-            .env_remove("LD_LIBRARY_PATH")
-            .spawn()
-            .map_err(|e| {
-                format!(
-                    "Failed to launch profile! Is the executable installed?\n{:?}",
-                    e
-                )
-            })?;
-        std::thread::spawn(move || { let _ = child.wait(); });
+        open_macos_app(&path, &arguments)
+    } else if use_obs_vkcapture {
+        let mut command = Command::new("obs-gamecapture");
+        command.arg(path_to_string(path)?).args(arguments);
+        let failure_message =
+            format!("{LAUNCH_FAILED_MESSAGE} Is obs-vkcapture installed and pathed?");
+        start_game(command, &failure_message)
     } else {
-        let path_str = path_to_string(path)?;
-
-        let mut child = Command::new("obs-gamecapture")
-            .args([path_str].iter().chain(&arguments))
-            .env_remove("LD_LIBRARY_PATH")
-            .spawn()
-            .map_err(|e| format!("Failed to launch profile! Is the executable installed? Is obs-vkcapture installed and pathed?\n{:?}", e))?;
-        std::thread::spawn(move || { let _ = child.wait(); });
+        let mut command = Command::new(path);
+        command.args(arguments);
+        start_game(command, LAUNCH_FAILED_MESSAGE)
     }
+}
+
+fn open_macos_app(executable: &Path, arguments: &[String]) -> Result<(), String> {
+    let app_bundle = executable
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|ext| ext == "app"))
+        .unwrap_or(executable);
+
+    // `open` exits once the app has started, and fails if the app is missing or broken.
+    let output = Command::new("open")
+        .arg(app_bundle)
+        .arg("--args")
+        .args(arguments)
+        .output()
+        .map_err(|e| format!("{LAUNCH_FAILED_MESSAGE}\n{e:?}"))?;
+
+    if !output.status.success() {
+        let reason = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("{LAUNCH_FAILED_MESSAGE}\n{}", reason.trim()));
+    }
+
+    Ok(())
+}
+
+fn start_game(mut command: Command, failure_message: &str) -> Result<(), String> {
+    let mut child = command
+        .env_remove("LD_LIBRARY_PATH")
+        .spawn()
+        .map_err(|e| format!("{failure_message}\n{e:?}"))?;
+
+    // Wait in the background so the finished game doesn't linger as a zombie process.
+    std::thread::spawn(move || { let _ = child.wait(); });
 
     Ok(())
 }
@@ -578,7 +578,7 @@ mod t {
             ".",
         ] {
             assert!(
-                super::resolve_executable_path(&install, escaping).is_err(),
+                super::resolve_executable_path(&install, escaping).is_none(),
                 "must refuse: {escaping:?}"
             );
         }
@@ -592,7 +592,7 @@ mod t {
                 "sub/C:/sentinel.exe",
             ] {
                 assert!(
-                    super::resolve_executable_path(&install, escaping).is_err(),
+                    super::resolve_executable_path(&install, escaping).is_none(),
                     "must refuse: {escaping:?}"
                 );
             }

@@ -35,31 +35,39 @@ export const uninstall = async (profile: ActiveProfile, profilePath: string, onF
     addTask(task);
 };
 
-// A quote with the backslashes before it, a separator, or plain text
-const LAUNCH_ARGUMENT_TOKEN = /\\*"|[ \t]+|[^ \t"\\]+|\\+/g;
+const LAUNCH_ARGUMENT_TOKEN = /(?<backslashes>\\*)"|(?<separator>[ \t]+)|[^ \t"\\]+|\\+/g;
 
 /** Splits like a Windows command line: `\"` is a literal quote, and `\\` before a quote is one backslash. */
 function parseLaunchArguments(input: string): string[] {
     const launchArguments: string[] = [];
+    // Undefined between arguments, since an argument can be an empty string ("")
     let current: string | undefined;
-    let quoted = false;
+    let insideQuotes = false;
 
-    for (const token of input.match(LAUNCH_ARGUMENT_TOKEN) ?? []) {
-        if (token.endsWith("\"")) {
-            const backslashes = token.length - 1;
-            current = (current ?? "") + "\\".repeat(Math.floor(backslashes / 2));
-            if (backslashes % 2 === 1) {
-                current += "\"";
-            } else {
-                quoted = !quoted;
+    for (const { 0: text, groups } of input.matchAll(LAUNCH_ARGUMENT_TOKEN)) {
+        const backslashes = groups?.backslashes;
+        const separator = groups?.separator;
+
+        if (backslashes !== undefined) {
+            const isLiteralQuote = backslashes.length % 2 === 1;
+            const literalBackslashes = "\\".repeat(Math.floor(backslashes.length / 2));
+
+            current = (current ?? "") + literalBackslashes + (isLiteralQuote ? "\"" : "");
+            if (!isLiteralQuote) {
+                insideQuotes = !insideQuotes;
             }
-        } else if (!quoted && token.trim() === "") {
-            if (current !== undefined) {
-                launchArguments.push(current);
-            }
+            continue;
+        }
+
+        const endsArgument = separator !== undefined && !insideQuotes;
+        if (!endsArgument) {
+            current = (current ?? "") + text;
+            continue;
+        }
+
+        if (current !== undefined) {
+            launchArguments.push(current);
             current = undefined;
-        } else {
-            current = (current ?? "") + token;
         }
     }
 
