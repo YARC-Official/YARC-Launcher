@@ -27,6 +27,8 @@ RWSB28HEvrtuwvPn3pweVBodgVi/d+UH22xDsL3K8VBgeRqaIrDdTvps
 static COMMAND_LINE_ARG_LAUNCH: LazyLock<Mutex<Option<String>>> =
     LazyLock::new(|| Mutex::new(None));
 
+static INSTALL_SWAP_LOCK: Mutex<()> = Mutex::new(());
+
 #[tauri::command]
 fn is_msvcp_install_required() -> bool {
     #[cfg(not(windows))]
@@ -38,20 +40,26 @@ fn is_msvcp_install_required() -> bool {
     };
 }
 
+fn yarc_folder_path() -> Result<PathBuf, String> {
+    let dirs = BaseDirs::new().ok_or("Failed to get base directories.")?;
+    Ok(dirs.data_local_dir().join("YARC"))
+}
+
+fn launcher_folder_path(yarc_folder: &Path) -> PathBuf {
+    yarc_folder.join("Launcher")
+}
+
+fn temp_folder_path(launcher_folder: &Path) -> PathBuf {
+    launcher_folder.join("Temp")
+}
+
 #[tauri::command(async)]
 fn get_important_dirs() -> Result<ImportantDirs, String> {
     // Get the important directories
 
-    let dirs = BaseDirs::new().ok_or("Failed to get base directories.")?;
-
-    let mut yarc_folder = PathBuf::from(dirs.data_local_dir());
-    yarc_folder.push("YARC");
-
-    let mut launcher_folder = PathBuf::from(&yarc_folder);
-    launcher_folder.push("Launcher");
-
-    let mut temp_folder = PathBuf::from(&launcher_folder);
-    temp_folder.push("Temp");
+    let yarc_folder = yarc_folder_path()?;
+    let launcher_folder = launcher_folder_path(&yarc_folder);
+    let temp_folder = temp_folder_path(&launcher_folder);
 
     // Create the directories if they don't exist
 
@@ -136,6 +144,11 @@ fn profile_folder_state(path: String, wanted_tag: String) -> ProfileFolderState 
     if let Ok(exists) = tag_file_exists {
         if !exists {
             return ProfileFolderState::FirstDownload;
+        }
+
+        if let Err(e) = restore_interrupted_swap(Path::new(&path)) {
+            println!("{}", e);
+            return ProfileFolderState::Error;
         }
 
         let tag = fs::read_to_string(tag_file);
@@ -353,14 +366,71 @@ fn ensure_tag_file_writable(tag_file: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn replace_installation(install_path: &Path, staging_path: &Path) -> Result<(), String> {
-    if install_path.exists() {
-        fs::remove_dir_all(install_path)
-            .map_err(|e| format!("Failed to remove old installation.\n{:?}", e))?;
+fn previous_install_path(profile_path: &Path) -> PathBuf {
+    profile_path.join("installation.previous")
+}
+
+fn move_previous_install_back(profile_path: &Path) -> Result<(), String> {
+    let previous_path = previous_install_path(profile_path);
+    let install_path = profile_path.join("installation");
+
+    if previous_path.exists() && !install_path.exists() {
+        fs::rename(&previous_path, &install_path)
+            .map_err(|e| format!("Failed to restore old installation.\n{:?}", e))?;
     }
 
-    fs::rename(staging_path, install_path)
-        .map_err(|e| format!("Failed to move new installation into place.\n{:?}", e))
+    Ok(())
+}
+
+fn restore_interrupted_swap(profile_path: &Path) -> Result<(), String> {
+    let _swap_guard = INSTALL_SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    move_previous_install_back(profile_path)
+}
+
+fn activate_staged_install(
+    profile_path: &Path,
+    staging_path: &Path,
+    tag: &str,
+) -> Result<(), String> {
+    let install_path = profile_path.join("installation");
+
+    fs::rename(staging_path, &install_path)
+        .map_err(|e| format!("Failed to move new installation into place.\n{:?}", e))?;
+
+    fs::write(profile_path.join("tag.txt"), tag).map_err(|e| {
+        let _ = fs::rename(&install_path, staging_path);
+        format!("Failed to write tag file.\n{:?}", e)
+    })
+}
+
+fn replace_installation(
+    profile_path: &Path,
+    staging_path: &Path,
+    tag: &str,
+) -> Result<(), String> {
+    let _swap_guard = INSTALL_SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let install_path = profile_path.join("installation");
+    let previous_path = previous_install_path(profile_path);
+    let removal_error =
+        |e: std::io::Error| format!("Failed to remove old installation.\n{:?}", e);
+
+    move_previous_install_back(profile_path)?;
+    if previous_path.exists() {
+        fs::remove_dir_all(&previous_path).map_err(removal_error)?;
+    }
+    if install_path.exists() {
+        fs::rename(&install_path, &previous_path).map_err(removal_error)?;
+    }
+
+    if let Err(e) = activate_staged_install(profile_path, staging_path, tag) {
+        return match move_previous_install_back(profile_path) {
+            Ok(()) => Err(e),
+            Err(restore_error) => Err(format!("{e}\n{restore_error}")),
+        };
+    }
+
+    let _ = fs::remove_dir_all(&previous_path);
+    Ok(())
 }
 
 fn install_staged_files(
@@ -378,12 +448,8 @@ fn install_staged_files(
         staged_file.extract_to(staging_path)?;
     }
 
-    let tag_file = profile_path.join("tag.txt");
-    ensure_tag_file_writable(&tag_file)?;
-
-    replace_installation(&profile_path.join("installation"), staging_path)?;
-
-    fs::write(&tag_file, tag).map_err(|e| format!("Failed to write tag file.\n{:?}", e))
+    ensure_tag_file_writable(&profile_path.join("tag.txt"))?;
+    replace_installation(profile_path, staging_path, tag)
 }
 
 /// The existing install is only replaced once every file has downloaded,
@@ -440,6 +506,8 @@ async fn download_and_install_profile(
 
 #[tauri::command(async)]
 fn uninstall_profile(profile_path: String) -> Result<(), String> {
+    let _ = fs::remove_dir_all(previous_install_path(Path::new(&profile_path)));
+
     let mut install_path = PathBuf::from(&profile_path);
     install_path.push("installation");
     clear_folder(&install_path)?;
@@ -544,8 +612,44 @@ fn clean_up_old_install(yarg_folder: String, setlist_folder: String) -> Result<(
     Ok(())
 }
 
+fn delete_leftover_downloads(temp_folder: &Path) {
+    let Ok(entries) = fs::read_dir(temp_folder) else {
+        return;
+    };
+
+    for path in entries.flatten().map(|entry| entry.path()) {
+        let is_download = path
+            .extension()
+            .is_some_and(|ext| ext == "temp" || ext == "temp_sig");
+        if is_download {
+            let _ = fs::remove_file(&path)
+                .inspect_err(|e| eprintln!("Failed to remove leftover download: {:?}", e));
+        }
+    }
+}
+
+fn clean_temp_unless_launcher_already_running(launcher_folder: &Path) -> std::io::Result<File> {
+    fs::create_dir_all(launcher_folder)?;
+    let running_lock = File::create(launcher_folder.join("running.lock"))?;
+
+    let is_only_launcher = running_lock.try_lock().is_ok();
+    if is_only_launcher {
+        delete_leftover_downloads(&temp_folder_path(launcher_folder));
+        running_lock.unlock()?;
+    }
+
+    running_lock.lock_shared()?;
+    Ok(running_lock)
+}
+
 fn main() {
     let args = CommandLineArgs::parse();
+
+    let _running_lock = yarc_folder_path().and_then(|yarc_folder| {
+        clean_temp_unless_launcher_already_running(&launcher_folder_path(&yarc_folder))
+            .map_err(|e| format!("Failed to clean up leftover downloads.\n{:?}", e))
+    })
+    .inspect_err(|e| eprintln!("{}", e));
 
     {
         // Stores the launch option in a static so the frontend can request it later.
@@ -838,5 +942,102 @@ mod t {
             "old install must still be in place"
         );
         assert!(!installation.join("hello.txt").exists(), "new install must not be swapped in");
+    }
+
+    fn write_staged_install(profile: &std::path::Path) -> PathBuf {
+        let staging = profile.join("installation.staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("hello.txt"), "hi there").unwrap();
+        staging
+    }
+
+    #[test]
+    fn failed_move_into_place_restores_old_install() {
+        let tp = TestProfile::new("swapfail");
+        let profile = PathBuf::from(&tp.profile_path);
+        let result = super::replace_installation(&profile, &profile.join("missing"), "v2");
+        assert!(result.is_err(), "missing staged install must fail the swap");
+        tp.assert_old_install_intact();
+        assert!(!super::previous_install_path(&profile).exists());
+    }
+
+    #[test]
+    fn failed_tag_write_restores_old_install() {
+        let tp = TestProfile::new("tagwritefail");
+        let profile = PathBuf::from(&tp.profile_path);
+        let staging = write_staged_install(&profile);
+        std::fs::remove_file(profile.join("tag.txt")).unwrap();
+        std::fs::create_dir(profile.join("tag.txt")).unwrap();
+
+        assert!(super::replace_installation(&profile, &staging, "v2").is_err());
+
+        let installation = profile.join("installation");
+        assert!(installation.join("old.txt").exists());
+        assert!(!installation.join("hello.txt").exists());
+    }
+
+    #[test]
+    fn interrupted_swap_is_restored_when_profile_is_checked() {
+        let tp = TestProfile::new("swapinterrupted");
+        let profile = PathBuf::from(&tp.profile_path);
+        std::fs::rename(
+            profile.join("installation"),
+            super::previous_install_path(&profile),
+        )
+        .unwrap();
+
+        super::profile_folder_state(tp.profile_path.clone(), "v2".to_string());
+        tp.assert_old_install_intact();
+    }
+
+    #[test]
+    fn swap_replaces_stale_previous_install() {
+        let tp = TestProfile::new("staleprevious");
+        let profile = PathBuf::from(&tp.profile_path);
+        let staging = write_staged_install(&profile);
+        let previous = super::previous_install_path(&profile);
+        std::fs::create_dir_all(&previous).unwrap();
+        std::fs::write(previous.join("older.txt"), "older").unwrap();
+
+        super::replace_installation(&profile, &staging, "v2").unwrap();
+
+        assert!(profile.join("installation").join("hello.txt").exists());
+        assert!(!previous.exists());
+        assert_eq!(std::fs::read_to_string(profile.join("tag.txt")).unwrap(), "v2");
+    }
+
+    #[test]
+    fn uninstall_removes_leftover_previous_install() {
+        let tp = TestProfile::new("uninstallprevious");
+        let profile = PathBuf::from(&tp.profile_path);
+        std::fs::create_dir_all(super::previous_install_path(&profile)).unwrap();
+
+        super::uninstall_profile(tp.profile_path.clone()).unwrap();
+        assert!(!profile.exists());
+    }
+
+    #[test]
+    fn startup_cleanup_only_deletes_downloads_when_no_launcher_is_running() {
+        let tp = TestProfile::new("startupcleanup");
+        let temp = super::temp_folder_path(&tp.root);
+        std::fs::create_dir_all(&temp).unwrap();
+        let archive = temp.join("uuid-0.temp");
+        let signature = temp.join("uuid-0.temp_sig");
+        let unrelated = temp.join("notes.txt");
+        for path in [&archive, &signature, &unrelated] {
+            std::fs::write(path, "leftover").unwrap();
+        }
+
+        let first_launcher = super::clean_temp_unless_launcher_already_running(&tp.root).unwrap();
+        assert!(!archive.exists() && !signature.exists());
+        assert!(unrelated.exists());
+
+        std::fs::write(&archive, "active download").unwrap();
+        let second_launcher = super::clean_temp_unless_launcher_already_running(&tp.root).unwrap();
+        assert!(archive.exists(), "another launcher's download must be kept");
+
+        drop((first_launcher, second_launcher));
+        let _third_launcher = super::clean_temp_unless_launcher_already_running(&tp.root).unwrap();
+        assert!(!archive.exists());
     }
 }
