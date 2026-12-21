@@ -1,12 +1,13 @@
 import { DownloadAndInstallTask } from "@app/tasks/Processors/DownloadAndInstallTask";
-import { ActiveProfile } from "./types";
+import { ActiveProfile, LaunchOptions } from "./types";
 import { addTask } from "@app/tasks";
 import { UninstallTask } from "@app/tasks/Processors/UninstallTask";
 import { getOS } from "@app/utils/os";
 import { invoke } from "@tauri-apps/api/core";
 import { useDirectories } from "./directories";
+import { useProfileStore } from "./store";
 import { createAndShowDialog, showErrorDialog } from "@app/dialogs";
-import { useOfflineStatus } from "@app/hooks/useOfflineStatus";
+import { refreshOfflineStatus } from "@app/hooks/useOfflineStatus";
 import { settingsManager } from "@app/settings";
 import { getApiLaunchArgument } from "@app/utils/graphicsApi";
 import { MsvcDialog } from "@app/dialogs/Dialogs/MsvcDialog";
@@ -34,49 +35,40 @@ export const uninstall = async (profile: ActiveProfile, profilePath: string, onF
     addTask(task);
 };
 
+// An unclosed quote runs to the end of the input.
+const QUOTED_SECTION = /"((?:\\"|[^"])*)(?:"|$)/g;
+const LAUNCH_ARGUMENT = new RegExp(`(?:${QUOTED_SECTION.source}|[^ \\t"])+`, "g");
+
 function parseLaunchArguments(input: string): string[] {
-    const args: string[] = [];
-    let current = "";
-    let inToken = false;
-    let inDouble = false;
+    const rawArguments = input.match(LAUNCH_ARGUMENT) ?? [];
 
-    for (let i = 0; i < input.length; i++) {
-        const c = input[i];
-
-        if (inDouble) {
-            if (c === "\\" && input[i + 1] === "\"") {
-                current += "\"";
-                i++;
-            } else if (c === "\"") {
-                inDouble = false;
-            } else {
-                current += c;
-            }
-            continue;
-        }
-
-        if (c === " " || c === "\t") {
-            if (inToken) {
-                args.push(current);
-                current = "";
-                inToken = false;
-            }
-        } else if (c === "\"") {
-            inDouble = true;
-            inToken = true;
-        } else {
-            current += c;
-            inToken = true;
-        }
-    }
-
-    if (inToken) {
-        args.push(current);
-    }
-
-    return args;
+    return rawArguments.map(rawArgument =>
+        rawArgument.replace(QUOTED_SECTION, (_section, quotedText: string) => quotedText.replace(/\\"/g, "\""))
+    );
 }
 
+function buildLaunchArguments(launchOptions: LaunchOptions, activeProfile: ActiveProfile, isOffline: boolean): string[] {
+    // The server JSON is not validated, so the list may be missing
+    const launchArguments = Array.isArray(launchOptions.arguments) ? [...launchOptions.arguments] : [];
+
+    const graphicsArgument = getApiLaunchArgument(activeProfile.graphicsApi);
+    if (graphicsArgument !== undefined) {
+        launchArguments.push(graphicsArgument);
+    }
+
+    if (launchOptions.offlineArgument !== undefined && isOffline) {
+        launchArguments.push(launchOptions.offlineArgument);
+    }
+
+    if (launchOptions.downloadLocationArgument !== undefined) {
+        launchArguments.push(launchOptions.downloadLocationArgument, settingsManager.getCache("downloadLocation"));
+    }
+
+    launchArguments.push(...parseLaunchArguments(activeProfile.launchArguments));
+    return launchArguments;
+}
+
+/** Launches the profile and records when it was played. Returns whether the launch succeeded. */
 export const launch = async (activeProfile: ActiveProfile, profilePath: string): Promise<boolean> => {
     if (activeProfile.profile.type !== "application") {
         showErrorDialog(`Cannot launch profile of type "${activeProfile.profile.type}"!`);
@@ -90,43 +82,24 @@ export const launch = async (activeProfile: ActiveProfile, profilePath: string):
         return false;
     }
 
-    const customArguments = parseLaunchArguments(activeProfile.launchArguments ?? "");
-    const versionArguments = Array.isArray(launchOptions.arguments) ? launchOptions.arguments : [];
-
-    const otherArguments: string[] = [];
-
-    const cachedConnected = !useOfflineStatus.getState().isOffline;
-    const connected = await Promise.race([
-        invoke<boolean>("is_connected_to_internet"),
-        new Promise<boolean>((resolve) => setTimeout(() => resolve(cachedConnected), 2000))
-    ]).catch(() => cachedConnected);
-    const isOffline = !connected;
-    useOfflineStatus.getState().setOffline(isOffline);
-
-    if (launchOptions.offlineArgument !== undefined && isOffline) {
-        otherArguments.push(launchOptions.offlineArgument);
-    }
-
-    if (launchOptions.downloadLocationArgument !== undefined) {
-        otherArguments.push(launchOptions.downloadLocationArgument);
-        otherArguments.push(settingsManager.getCache("downloadLocation"));
-    }
-
-    const apiArgument = getApiLaunchArgument(activeProfile.graphicsApi);
-    const graphicsArguments = apiArgument === undefined ? [] : [apiArgument];
+    const isOffline = await refreshOfflineStatus();
+    const launchArguments = buildLaunchArguments(launchOptions, activeProfile, isOffline);
 
     try {
         await invoke("launch_profile", {
             profilePath: profilePath,
             execPath: launchOptions.executablePath,
             useObsVkcapture: os === "linux" && activeProfile.useObsVkcapture,
-            arguments: [...versionArguments, ...graphicsArguments, ...otherArguments, ...customArguments]
+            arguments: launchArguments
         });
-        return true;
     } catch (e) {
         showErrorDialog(e instanceof Error ? e.message : String(e));
         return false;
     }
+
+    activeProfile.lastPlayed = new Date().toISOString();
+    await useProfileStore.getState().updateProfile(activeProfile);
+    return true;
 };
 
 export const openInstallFolder = async (activeProfile: ActiveProfile, profilePath: string): Promise<void> => {

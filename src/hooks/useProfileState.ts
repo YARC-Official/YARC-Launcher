@@ -106,13 +106,7 @@ export const useProfileState = (profileUUID: string): ProfileState => {
                 return false;
             }
 
-            const launched = await launch(activeProfile, profilePath);
-            if (launched) {
-                activeProfile.lastPlayed = new Date().toISOString();
-                await profiles.updateProfile(activeProfile);
-            }
-
-            return launched;
+            return await launch(activeProfile, profilePath);
         },
         openInstallFolder: async () => {
             if (loading) {

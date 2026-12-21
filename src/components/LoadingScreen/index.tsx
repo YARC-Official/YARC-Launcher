@@ -144,9 +144,6 @@ const LoadingScreen: React.FC<Props> = (props: Props) => {
                             const launched = await launch(profile, path);
 
                             if (launched) {
-                                profile.lastPlayed = new Date().toISOString();
-                                await profileStore.updateProfile(profile);
-
                                 appWindow.close();
                             }
                         } else {

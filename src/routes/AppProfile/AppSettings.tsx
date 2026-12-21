@@ -110,7 +110,7 @@ const AppSettings: React.FC<Props> = ({ activeProfile, setSettingsOpen }: Props)
     });
 
     const [displayName, setDisplayName] = useState<string>(initalDisplayName);
-    const [launchArguments, setLaunchArguments] = useState<string>(activeProfile.launchArguments ?? "");
+    const [launchArguments, setLaunchArguments] = useState<string>(activeProfile.launchArguments);
     const [obsVkcapture, setObsVkcapture] = useState<boolean>(activeProfile.useObsVkcapture);
     const [graphicsApi, setGraphicsApi] = useState<GraphicsApi>(activeProfile.graphicsApi);
     const [selectedVerison, setSelectedVersion] = useState<string | undefined>(activeProfile.selectedVersion);

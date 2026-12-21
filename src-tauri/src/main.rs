@@ -5,8 +5,9 @@ mod types;
 mod utils;
 
 use std::{
+    ffi::OsStr,
     fs::{self, File},
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
     process::Command,
     sync::{LazyLock, Mutex},
 };
@@ -342,36 +343,42 @@ fn uninstall_profile(profile_path: String) -> Result<(), String> {
 const EXECUTABLE_OUTSIDE_INSTALL_MESSAGE: &str =
     "Failed to launch profile! The executable path points outside the install folder.";
 
-fn resolve_executable_path(install_dir: &PathBuf, exec_path: &str) -> Result<PathBuf, String> {
-    use std::path::Component;
-
-    let outside_message = EXECUTABLE_OUTSIDE_INSTALL_MESSAGE;
-
-    let mut parts: Vec<std::ffi::OsString> = Vec::new();
-    for component in PathBuf::from(exec_path).components() {
+/// Resolves the server-supplied `exec_path`, refusing any path that leaves `install_dir`.
+fn resolve_executable_path(install_dir: &Path, exec_path: &str) -> Result<PathBuf, String> {
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for component in Path::new(exec_path).components() {
         match component {
-            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::Normal(part) => parts.push(part),
             Component::CurDir => {}
             Component::ParentDir => {
-                if parts.pop().is_none() {
-                    return Err(outside_message.to_string());
-                }
+                parts.pop().ok_or(EXECUTABLE_OUTSIDE_INSTALL_MESSAGE)?;
             }
             Component::RootDir | Component::Prefix(_) => {
-                return Err(outside_message.to_string());
+                return Err(EXECUTABLE_OUTSIDE_INSTALL_MESSAGE.to_string());
             }
         }
     }
 
     if parts.is_empty() {
-        return Err(outside_message.to_string());
+        return Err(EXECUTABLE_OUTSIDE_INSTALL_MESSAGE.to_string());
     }
 
-    let mut resolved = install_dir.clone();
-    for part in &parts {
-        resolved.push(part);
+    let mut resolved = install_dir.to_path_buf();
+    resolved.extend(parts);
+
+    if links_outside(install_dir, &resolved) {
+        return Err(EXECUTABLE_OUTSIDE_INSTALL_MESSAGE.to_string());
     }
+
     Ok(resolved)
+}
+
+/// Whether symlinks make `path` point outside `dir`. A path that doesn't exist links nowhere.
+fn links_outside(dir: &Path, path: &Path) -> bool {
+    match (fs::canonicalize(dir), fs::canonicalize(path)) {
+        (Ok(real_dir), Ok(real_path)) => !real_path.starts_with(real_dir),
+        _ => false,
+    }
 }
 
 #[tauri::command]
@@ -381,17 +388,8 @@ fn launch_profile(
     use_obs_vkcapture: bool,
     arguments: Vec<String>,
 ) -> Result<(), String> {
-    let mut install_dir = PathBuf::from(&profile_path);
-    install_dir.push("installation");
-
+    let install_dir = Path::new(&profile_path).join("installation");
     let path = resolve_executable_path(&install_dir, &exec_path)?;
-
-    // A symlink inside the install folder must not smuggle the launch outside it.
-    if let (Ok(base), Ok(target)) = (fs::canonicalize(&install_dir), fs::canonicalize(&path)) {
-        if !target.starts_with(&base) {
-            return Err(EXECUTABLE_OUTSIDE_INSTALL_MESSAGE.to_string());
-        }
-    }
 
     if cfg!(target_os = "macos") {
         // Find the path to the .app bundle
