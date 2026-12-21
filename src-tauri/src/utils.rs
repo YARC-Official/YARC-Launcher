@@ -60,9 +60,8 @@ fn reset_download_file(
         .set_len(0)
         .and_then(|_| inner.seek(SeekFrom::Start(0)))
         .map_err(|e| format!("Error while restarting download.\n{:?}", e))?;
-    // last_resume_point is deliberately left alone: the next attempt must get
-    // past it to count as progress, otherwise a server that always stops at
-    // the same byte would be retried forever.
+    // Don't reset last_resume_point, or a server that always stops at the
+    // same byte would look like progress on every try and never give up.
     *current_downloaded = 0;
     Ok(())
 }
@@ -136,9 +135,8 @@ pub async fn download(
             let (range_start, range_total) = partial_content_range(response.headers());
 
             if current_downloaded > 0 && range_start != Some(current_downloaded) {
-                // The body doesn't provably continue where our partial file
-                // ends (absent/unparseable Content-Range counts as unproven),
-                // so appending it could corrupt the file. Restart instead.
+                // We can't tell this body continues our partial file, so
+                // adding it on could corrupt the file. Restart instead.
                 reset_download_file(&mut file, &mut current_downloaded)?;
                 continue 'retry;
             }
@@ -468,7 +466,6 @@ mod tests {
     #[test]
     fn short_download_from_range_ignoring_server_errors_instead_of_looping() {
         let body: Vec<u8> = (0..100u32).map(|i| i as u8).collect();
-        // Always promises 100 bytes, sends 40, and ignores Range.
         let (url, requests) = start_server(move |_, _| {
             let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec();
             resp.extend_from_slice(&body[..40]);
@@ -498,7 +495,6 @@ mod tests {
                 return resp;
             }
             if start == Some(40) {
-                // 206 with the whole body again, but no Content-Range.
                 let mut resp = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec();
                 resp.extend_from_slice(&body);
                 return resp;
@@ -516,8 +512,6 @@ mod tests {
     #[test]
     fn persistent_partial_without_content_range_errors_instead_of_looping() {
         let body: Vec<u8> = (0..100u32).map(|i| i as u8).collect();
-        // Every resume is answered 206 without Content-Range, every fresh
-        // request truncates at the same byte.
         let (url, requests) = start_server(move |_, req| {
             if range_start(req).is_some_and(|s| s > 0) {
                 let mut resp = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec();

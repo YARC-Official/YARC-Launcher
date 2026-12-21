@@ -287,9 +287,6 @@ async fn stage_release_file(
     Ok((temp_file, file.file_type.clone()))
 }
 
-/// Fails before the old install is touched when the tag can never be
-/// written, so a tag-write problem cannot strand a new install in place
-/// while reporting failure.
 fn ensure_tag_file_writable(tag_file: &std::path::Path) -> Result<(), String> {
     let tag_error = |e: std::io::Error| format!("Failed to write tag file.\n{:?}", e);
 
@@ -300,7 +297,6 @@ fn ensure_tag_file_writable(tag_file: &std::path::Path) -> Result<(), String> {
                 "tag file path is a directory",
             )));
         }
-        // Opening for write without truncating leaves the old tag untouched.
         fs::OpenOptions::new()
             .write(true)
             .open(tag_file)
@@ -814,7 +810,6 @@ mod t {
     #[test]
     fn unwritable_tag_fails_before_replacing_old_install() {
         let tp = TestProfile::new("tagdir");
-        // A directory where the tag file belongs cannot be written as a file.
         let tag_path = PathBuf::from(&tp.profile_path).join("tag.txt");
         std::fs::remove_file(&tag_path).unwrap();
         std::fs::create_dir(&tag_path).unwrap();
