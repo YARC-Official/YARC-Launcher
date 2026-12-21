@@ -339,6 +339,41 @@ fn uninstall_profile(profile_path: String) -> Result<(), String> {
     Ok(())
 }
 
+const EXECUTABLE_OUTSIDE_INSTALL_MESSAGE: &str =
+    "Failed to launch profile! The executable path points outside the install folder.";
+
+fn resolve_executable_path(install_dir: &PathBuf, exec_path: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    let outside_message = EXECUTABLE_OUTSIDE_INSTALL_MESSAGE;
+
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for component in PathBuf::from(exec_path).components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Err(outside_message.to_string());
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(outside_message.to_string());
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        return Err(outside_message.to_string());
+    }
+
+    let mut resolved = install_dir.clone();
+    for part in &parts {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
 #[tauri::command]
 fn launch_profile(
     profile_path: String,
@@ -346,9 +381,17 @@ fn launch_profile(
     use_obs_vkcapture: bool,
     arguments: Vec<String>,
 ) -> Result<(), String> {
-    let mut path = PathBuf::from(&profile_path);
-    path.push("installation");
-    path.push(exec_path);
+    let mut install_dir = PathBuf::from(&profile_path);
+    install_dir.push("installation");
+
+    let path = resolve_executable_path(&install_dir, &exec_path)?;
+
+    // A symlink inside the install folder must not smuggle the launch outside it.
+    if let (Ok(base), Ok(target)) = (fs::canonicalize(&install_dir), fs::canonicalize(&path)) {
+        if !target.starts_with(&base) {
+            return Err(EXECUTABLE_OUTSIDE_INSTALL_MESSAGE.to_string());
+        }
+    }
 
     if cfg!(target_os = "macos") {
         // Find the path to the .app bundle
@@ -356,6 +399,13 @@ fn launch_profile(
             .ancestors()
             .find(|p| p.extension().is_some_and(|ext| ext == "app"))
             .unwrap_or(path.as_path());
+
+        if !app_path.exists() {
+            return Err(format!(
+                "Failed to launch profile! Is the executable installed?\n{:?}",
+                app_path
+            ));
+        }
 
         Command::new("open")
             .arg(app_path)
@@ -475,8 +525,52 @@ fn main() {
 
 #[cfg(test)]
 mod t {
+    use std::path::PathBuf;
+
     #[test]
     fn test_msvcp_installed() {
         println!("{}", super::is_msvcp_install_required());
+    }
+
+    #[test]
+    fn executable_path_inside_install_folder_resolves() {
+        let install = PathBuf::from("profile").join("installation");
+        assert_eq!(
+            super::resolve_executable_path(&install, "./YARG.exe").unwrap(),
+            install.join("YARG.exe")
+        );
+        assert_eq!(
+            super::resolve_executable_path(&install, "./YARG.app/Contents/MacOS/YARG").unwrap(),
+            install.join("YARG.app").join("Contents").join("MacOS").join("YARG")
+        );
+        assert_eq!(
+            super::resolve_executable_path(&install, "sub/../YARG.exe").unwrap(),
+            install.join("YARG.exe")
+        );
+    }
+
+    #[test]
+    fn executable_path_escaping_install_folder_is_refused() {
+        let install = PathBuf::from("profile").join("installation");
+        for escaping in [
+            "../sentinel.exe",
+            "sub/../../sentinel.exe",
+            "/sentinel.exe",
+            "",
+            ".",
+        ] {
+            assert!(
+                super::resolve_executable_path(&install, escaping).is_err(),
+                "must refuse: {escaping:?}"
+            );
+        }
+        if cfg!(windows) {
+            for escaping in [r"C:\sentinel.exe", r"C:sentinel.exe", r"\\share\sentinel.exe"] {
+                assert!(
+                    super::resolve_executable_path(&install, escaping).is_err(),
+                    "must refuse: {escaping:?}"
+                );
+            }
+        }
     }
 }

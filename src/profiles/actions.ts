@@ -34,27 +34,76 @@ export const uninstall = async (profile: ActiveProfile, profilePath: string, onF
     addTask(task);
 };
 
-export const launch = async (activeProfile: ActiveProfile, profilePath: string): Promise<void> => {
+function parseLaunchArguments(input: string): string[] {
+    const args: string[] = [];
+    let current = "";
+    let inToken = false;
+    let inDouble = false;
+
+    for (let i = 0; i < input.length; i++) {
+        const c = input[i];
+
+        if (inDouble) {
+            if (c === "\\" && input[i + 1] === "\"") {
+                current += "\"";
+                i++;
+            } else if (c === "\"") {
+                inDouble = false;
+            } else {
+                current += c;
+            }
+            continue;
+        }
+
+        if (c === " " || c === "\t") {
+            if (inToken) {
+                args.push(current);
+                current = "";
+                inToken = false;
+            }
+        } else if (c === "\"") {
+            inDouble = true;
+            inToken = true;
+        } else {
+            current += c;
+            inToken = true;
+        }
+    }
+
+    if (inToken) {
+        args.push(current);
+    }
+
+    return args;
+}
+
+export const launch = async (activeProfile: ActiveProfile, profilePath: string): Promise<boolean> => {
     if (activeProfile.profile.type !== "application") {
         showErrorDialog(`Cannot launch profile of type "${activeProfile.profile.type}"!`);
-        return;
+        return false;
     }
 
     const os = await getOS();
     const launchOptions = activeProfile.version.launchOptions?.[os];
-    if (launchOptions === undefined) {
+    if (launchOptions === undefined || !launchOptions.executablePath) {
         showErrorDialog(`Launch options not configured on profile for "${os}"!`);
-        return;
+        return false;
     }
 
-    let customArguments: string[] = [];
-    if (activeProfile.launchArguments.trim().length > 0) {
-        customArguments = activeProfile.launchArguments.trim().split(" ");
-    }
+    const customArguments = parseLaunchArguments(activeProfile.launchArguments ?? "");
+    const versionArguments = Array.isArray(launchOptions.arguments) ? launchOptions.arguments : [];
 
     const otherArguments: string[] = [];
 
-    if (launchOptions.offlineArgument !== undefined && useOfflineStatus.getState().isOffline) {
+    const cachedConnected = !useOfflineStatus.getState().isOffline;
+    const connected = await Promise.race([
+        invoke<boolean>("is_connected_to_internet"),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(cachedConnected), 2000))
+    ]).catch(() => cachedConnected);
+    const isOffline = !connected;
+    useOfflineStatus.getState().setOffline(isOffline);
+
+    if (launchOptions.offlineArgument !== undefined && isOffline) {
         otherArguments.push(launchOptions.offlineArgument);
     }
 
@@ -63,15 +112,20 @@ export const launch = async (activeProfile: ActiveProfile, profilePath: string):
         otherArguments.push(settingsManager.getCache("downloadLocation"));
     }
 
+    const apiArgument = getApiLaunchArgument(activeProfile.graphicsApi);
+    const graphicsArguments = apiArgument === undefined ? [] : [apiArgument];
+
     try {
         await invoke("launch_profile", {
             profilePath: profilePath,
             execPath: launchOptions.executablePath,
             useObsVkcapture: os === "linux" && activeProfile.useObsVkcapture,
-            arguments: [...launchOptions.arguments, getApiLaunchArgument(activeProfile.graphicsApi), ...otherArguments, ...customArguments]
+            arguments: [...versionArguments, ...graphicsArguments, ...otherArguments, ...customArguments]
         });
+        return true;
     } catch (e) {
-        showErrorDialog(e as string);
+        showErrorDialog(e instanceof Error ? e.message : String(e));
+        return false;
     }
 };
 

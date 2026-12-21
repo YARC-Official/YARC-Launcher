@@ -56,10 +56,16 @@ export const useProfileStore = create<ProfileStore>()((set, get) => ({
             }
         }
 
-        // Older profile without graphicsAPI setting
+        // Older profiles missing newer settings fields
         for (const profile of activeProfiles) {
             if (profile.graphicsApi === undefined) {
                 profile.graphicsApi = GraphicsApi.Default;
+            }
+            if (profile.launchArguments === undefined) {
+                profile.launchArguments = "";
+            }
+            if (profile.useObsVkcapture === undefined) {
+                profile.useObsVkcapture = false;
             }
         }
 
