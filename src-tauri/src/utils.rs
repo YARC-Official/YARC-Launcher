@@ -60,33 +60,174 @@ fn reset_download_file(
         .set_len(0)
         .and_then(|_| inner.seek(SeekFrom::Start(0)))
         .map_err(|e| format!("Error while restarting download.\n{:?}", e))?;
-    // Don't reset last_resume_point, or a server that always stops at the
+    // Don't reset last_retry_position, or a server that always stops at the
     // same byte would look like progress on every try and never give up.
     *current_downloaded = 0;
     Ok(())
 }
 
-/// Reads a "Content-Range: bytes <start>-<end>/<total>" header from a 206
-/// response, returning the range start and the full file size the server sent.
-fn partial_content_range(headers: &reqwest::header::HeaderMap) -> (Option<u64>, Option<u64>) {
-    let Some(value) = headers
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim())
-    else {
-        return (None, None);
-    };
+/// The parts of a "Content-Range: bytes <start>-<end>/<total>" header on a 206
+/// response: where the sent bytes start and the full size of the file.
+struct ContentRange {
+    start: Option<u64>,
+    total: Option<u64>,
+}
 
-    let start = value
-        .strip_prefix("bytes ")
-        .and_then(|v| v.split('-').next())
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    let total = value
-        .rsplit('/')
-        .next()
-        .and_then(|v| v.trim().parse::<u64>().ok());
+impl ContentRange {
+    fn from_headers(headers: &HeaderMap) -> Self {
+        let Some(value) = headers
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim())
+        else {
+            return ContentRange { start: None, total: None };
+        };
 
-    (start, total)
+        let start = value
+            .strip_prefix("bytes ")
+            .and_then(|v| v.split('-').next())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let total = value
+            .rsplit('/')
+            .next()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+
+        ContentRange { start, total }
+    }
+}
+
+fn is_partial_content(response: &reqwest::Response) -> bool {
+    response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+}
+
+fn expected_file_size(
+    response: &reqwest::Response,
+    already_downloaded: u64,
+    previous_estimate: Option<u64>,
+) -> Option<u64> {
+    let body_length = response.content_length();
+
+    if is_partial_content(response) {
+        ContentRange::from_headers(response.headers())
+            .total
+            .or_else(|| body_length.map(|len| len + already_downloaded))
+            .or(previous_estimate)
+    } else {
+        body_length.or(previous_estimate)
+    }
+}
+
+async fn request_from(url: &str, already_downloaded: u64) -> Result<reqwest::Response, String> {
+    let mut request = REQWEST_CLIENT.get(url);
+    if already_downloaded > 0 {
+        request = request.header(RANGE, format!("bytes={already_downloaded}-"));
+    }
+
+    request
+        .send()
+        .await
+        .map_err(|e| format!("Failed to initialize download from `{}`.\n{:?}", &url, e))?
+        .error_for_status()
+        .map_err(|e| {
+            format!(
+                "Failed to download from `{}`. The server returned an error.\n{:?}",
+                &url, e
+            )
+        })
+}
+
+struct ProgressReporter<'a> {
+    app_handle: Option<&'a AppHandle>,
+    file_count: u64,
+    file_index: u64,
+}
+
+impl ProgressReporter<'_> {
+    fn report(&self, downloaded: u64, file_size: Option<u64>) {
+        let Some(app) = self.app_handle else {
+            return;
+        };
+
+        // The progress payload reports 0 when no size is known (chunked responses)
+        let file_size = file_size.unwrap_or(0);
+        let _ = app.emit(
+            "progress_info",
+            ProgressPayload {
+                state: "downloading".to_string(),
+                current: downloaded + (file_size * self.file_index),
+                total: file_size * self.file_count,
+            },
+        );
+    }
+}
+
+struct StreamEnd {
+    downloaded: u64,
+    error: Option<reqwest::Error>,
+}
+
+enum Interruption {
+    StreamError(reqwest::Error),
+    EndedEarly { file_size: u64 },
+}
+
+impl Interruption {
+    fn of(stream_end: StreamEnd, file_size: Option<u64>) -> Option<Self> {
+        match (stream_end.error, file_size) {
+            (_, Some(size)) if stream_end.downloaded >= size => None,
+            (Some(e), _) => Some(Interruption::StreamError(e)),
+            (None, Some(size)) => Some(Interruption::EndedEarly { file_size: size }),
+            (None, None) => None,
+        }
+    }
+
+    fn retry_warning(&self, downloaded: u64) -> String {
+        match self {
+            Interruption::StreamError(e) => format!("Error while downloading file.({e:?}) downloading file, retrying from {downloaded}"),
+            Interruption::EndedEarly { file_size } => format!("Download ended early at {downloaded} of {file_size} bytes, retrying from {downloaded}"),
+        }
+    }
+
+    fn into_error(self, url: &str, downloaded: u64) -> String {
+        match self {
+            Interruption::StreamError(e) => format!("Error while downloading file.\n{:?}", e),
+            Interruption::EndedEarly { file_size } => format!("Download from `{}` ended early ({downloaded} of {file_size} bytes downloaded).", url),
+        }
+    }
+}
+
+async fn write_body_to_file(
+    response: reqwest::Response,
+    file: &mut BufWriter<File>,
+    already_downloaded: u64,
+    file_size: Option<u64>,
+    progress: &ProgressReporter<'_>,
+) -> Result<StreamEnd, String> {
+    let mut downloaded = already_downloaded;
+    let mut stream = response.bytes_stream();
+    let mut emit_timer = Instant::now();
+
+    while let Some(item) = stream.next().await {
+        let chunk = match item {
+            Ok(chunk) => chunk,
+            Err(e) => return Ok(StreamEnd { downloaded, error: Some(e) }),
+        };
+        file.write_all(&chunk)
+            .map_err(|e| format!("Error while writing to file.\n{:?}", e))?;
+
+        downloaded += chunk.len() as u64;
+        if let Some(size) = file_size {
+            downloaded = downloaded.min(size);
+        }
+
+        // Emitting too often could cause crashes, so buffer it to the buffer rate
+        if emit_timer.elapsed() >= Duration::from_secs_f64(EMIT_BUFFER_RATE) {
+            progress.report(downloaded, file_size);
+            emit_timer = Instant::now();
+        }
+    }
+
+    Ok(StreamEnd { downloaded, error: None })
 }
 
 pub async fn download(
@@ -103,118 +244,48 @@ pub async fn download(
             e
         )
     })?);
+    let progress = ProgressReporter { app_handle, file_count, file_index };
+
     let mut current_downloaded: u64 = 0;
-    let mut last_resume_point = 0;
+    let mut last_retry_position: u64 = 0;
     // Full size of the file, when the server reported one (absent for chunked responses)
-    let mut expected_total: Option<u64> = None;
+    let mut file_size: Option<u64> = None;
 
-    'retry: loop {
-        let mut request = REQWEST_CLIENT.get(url);
+    loop {
+        let response = request_from(url, current_downloaded).await?;
+
         if current_downloaded > 0 {
-            request = request.header(RANGE, format!("bytes={current_downloaded}-"));
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| format!("Failed to initialize download from `{}`.\n{:?}", &url, e))?
-            .error_for_status()
-            .map_err(|e| {
-                format!(
-                    "Failed to download from `{}`. The server returned an error.\n{:?}",
-                    &url, e
-                )
-            })?;
+            let resumed = is_partial_content(&response);
+            let continues_partial_file = resumed
+                && ContentRange::from_headers(response.headers()).start == Some(current_downloaded);
 
-        if current_downloaded > 0 && response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            // The server ignored our Range request and is sending the full
-            // body again, so restart the file instead of appending to it.
-            reset_download_file(&mut file, &mut current_downloaded)?;
-        }
-
-        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-            let (range_start, range_total) = partial_content_range(response.headers());
-
-            if current_downloaded > 0 && range_start != Some(current_downloaded) {
-                // We can't tell this body continues our partial file, so
-                // adding it on could corrupt the file. Restart instead.
+            if !continues_partial_file {
+                // The body doesn't provably pick up where our partial file ends,
+                // so start the file over instead of appending to it. A full body
+                // can still be used; a partial one has to be requested again.
                 reset_download_file(&mut file, &mut current_downloaded)?;
-                continue 'retry;
-            }
-
-            expected_total = range_total
-                .or_else(|| response.content_length().map(|len| len + current_downloaded))
-                .or(expected_total);
-        } else if let Some(len) = response.content_length() {
-            expected_total = Some(len);
-        }
-        // The progress payload reports 0 when no size is known (chunked responses)
-        let reported_total = expected_total.unwrap_or(0);
-
-        let mut stream = response.bytes_stream();
-
-        let mut emit_timer = Instant::now();
-
-        while let Some(item) = stream.next().await {
-            let chunk = match item {
-                Ok(chunk) => chunk,
-                Err(e) => {
-                    if expected_total == Some(current_downloaded) {
-                        // We already have every byte, a late stream error doesn't matter
-                        break;
-                    }
-                    // As long as it's making progress we'll keep trying
-                    let made_progress_since_resume = current_downloaded > last_resume_point;
-                    if made_progress_since_resume {
-                        warn!("Error while downloading file.({e:?}) downloading file, retrying from {current_downloaded}");
-                        last_resume_point = current_downloaded;
-                        continue 'retry;
-                    } else {
-                        return Err(format!("Error while downloading file.\n{:?}", e));
-                    }
-                }
-            };
-            file.write_all(&chunk)
-                .map_err(|e| format!("Error while writing to file.\n{:?}", e))?;
-
-            current_downloaded += chunk.len() as u64;
-            if let Some(total) = expected_total {
-                current_downloaded = current_downloaded.min(total);
-            }
-
-            // Emitting too often could cause crashes, so buffer it to the buffer rate
-            if let Some(app) = app_handle {
-                if emit_timer.elapsed() >= Duration::from_secs_f64(EMIT_BUFFER_RATE) {
-                    let _ = app.emit(
-                        "progress_info",
-                        ProgressPayload {
-                            state: "downloading".to_string(),
-                            current: current_downloaded + (reported_total * file_index),
-                            total: reported_total * file_count,
-                        },
-                    );
-
-                    emit_timer = Instant::now();
+                if resumed {
+                    continue;
                 }
             }
         }
 
-        // A stream that ended early with bytes still missing is not a success
-        if let Some(total) = expected_total {
-            if current_downloaded < total {
-                let made_progress_since_resume = current_downloaded > last_resume_point;
-                if made_progress_since_resume {
-                    warn!("Download ended early at {current_downloaded} of {total} bytes, retrying from {current_downloaded}");
-                    last_resume_point = current_downloaded;
-                    continue 'retry;
-                }
-                return Err(format!(
-                    "Download from `{}` ended early ({current_downloaded} of {total} bytes downloaded).",
-                    &url
-                ));
-            }
+        file_size = expected_file_size(&response, current_downloaded, file_size);
+
+        let stream_end = write_body_to_file(response, &mut file, current_downloaded, file_size, &progress).await?;
+        current_downloaded = stream_end.downloaded;
+
+        let Some(interruption) = Interruption::of(stream_end, file_size) else {
+            break;
+        };
+
+        let made_progress_since_last_retry = current_downloaded > last_retry_position;
+        if !made_progress_since_last_retry {
+            return Err(interruption.into_error(url, current_downloaded));
         }
 
-        break;
+        warn!("{}", interruption.retry_warning(current_downloaded));
+        last_retry_position = current_downloaded;
     }
 
     file.flush()

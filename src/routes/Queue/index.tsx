@@ -5,7 +5,7 @@ import * as Progress from "@radix-ui/react-progress";
 import { useEffect, useState } from "react";
 import { InstallingIcon, QueueListIcon } from "@app/assets/Icons";
 import QueueStore from "@app/tasks/queue";
-import { usePayload } from "@app/tasks/payload";
+import { calculatePayloadPercentage, usePayload } from "@app/tasks/payload";
 import { useCurrentTask } from "@app/tasks";
 
 function Queue() {
@@ -28,8 +28,7 @@ function Queue() {
 
     function getProgressValue() {
         if (payload?.state === "downloading") {
-            // total is 0 when the server doesn't report the file size up front
-            return payload.total > 0 ? payload.current / payload.total * 100.0 : 0;
+            return calculatePayloadPercentage(payload) ?? 0;
         } else {
             return 100;
         }

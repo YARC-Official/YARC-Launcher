@@ -6,7 +6,7 @@ mod utils;
 
 use std::{
     fs::{self, File},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::{LazyLock, Mutex},
 };
@@ -225,69 +225,114 @@ fn emit_progress(handle: Option<&AppHandle>, state: &str, current: u64, total: u
     }
 }
 
-fn remove_staged_temp_files(staged: &[(PathBuf, String)]) {
-    for (path, _) in staged {
-        let _ = fs::remove_file(path);
-        let _ = fs::remove_file(path.with_extension("temp_sig"));
+struct StagedFile {
+    archive: PathBuf,
+    signature: PathBuf,
+    file_type: String,
+}
+
+impl StagedFile {
+    fn new(temp_path: &str, uuid: &str, number: usize, file_type: &str) -> Self {
+        let temp_folder = PathBuf::from(temp_path);
+        StagedFile {
+            archive: temp_folder.join(format!("{}-{}.temp", uuid, number)),
+            signature: temp_folder.join(format!("{}-{}.temp_sig", uuid, number)),
+            file_type: file_type.to_string(),
+        }
+    }
+
+    fn delete_from_disk(&self) {
+        let _ = fs::remove_file(&self.archive);
+        let _ = fs::remove_file(&self.signature);
+    }
+
+    fn extract_to(&self, destination: &Path) -> Result<(), String> {
+        match self.file_type.as_str() {
+            "zip" => extract(&self.archive, destination),
+            "7z" => extract_7z(&self.archive, destination),
+            "encrypted" => extract_encrypted(&self.archive, destination),
+            _ => Err("Unhandled release file type.".to_string()),
+        }
     }
 }
 
-/// On failure the file's own temp files are removed and the error
-/// returned; temp files staged by earlier calls are the caller's
-/// to clean up.
-async fn stage_release_file(
+fn delete_staged_files(staged: &[StagedFile]) {
+    for staged_file in staged {
+        staged_file.delete_from_disk();
+    }
+}
+
+fn verify_signature(staged_file: &StagedFile) -> Result<(), String> {
+    let pk_box = PublicKeyBox::from_string(YARG_PUB_KEY).unwrap();
+    let pk = pk_box.into_public_key().unwrap();
+
+    let sig_box = SignatureBox::from_file(&staged_file.signature).map_err(|e| {
+        format!("Invalid signature file! Try reinstalling. If it keeps failing, let us know ASAP!\n{:?}", e)
+    })?;
+
+    let zip_file = File::open(&staged_file.archive).map_err(|e| {
+        format!("Failed to open zip while verifying.\n{:?}", e)
+    })?;
+    minisign::verify(&pk, &sig_box, zip_file, true, false, false).map_err(|_| {
+        "Failed to verify downloaded zip file! Try reinstalling. If it keeps failing, let us know ASAP!".to_string()
+    })
+}
+
+async fn download_and_verify(
+    handle: Option<&AppHandle>,
+    file: &ReleaseContentFile,
+    staged_file: &StagedFile,
+    file_index: u64,
+    file_count: u64,
+) -> Result<(), String> {
+    download(handle, &file.url, &staged_file.archive, file_count, file_index).await?;
+
+    let Some(sig_url) = &file.sig_url else {
+        return Ok(());
+    };
+
+    emit_progress(handle, "verifying", file_index + 1, file_count);
+
+    // Download sig file (don't pass app so it doesn't emit an update)
+    download(None, sig_url, &staged_file.signature, 0, 0).await?;
+
+    verify_signature(staged_file)
+}
+
+/// On failure every file downloaded so far is deleted before the error is returned.
+async fn download_release_files(
     handle: Option<&AppHandle>,
     uuid: &str,
     temp_path: &str,
-    staged_index: usize,
-    file: &ReleaseContentFile,
-    file_index: usize,
-    file_count: u64,
-) -> Result<(PathBuf, String), String> {
-    let mut temp_file = PathBuf::from(temp_path);
-    temp_file.push(format!("{}-{}.temp", uuid, staged_index));
-    let mut sig_file = PathBuf::from(temp_path);
-    sig_file.push(format!("{}-{}.temp_sig", uuid, staged_index));
-    let _ = fs::remove_file(&temp_file);
-    let _ = fs::remove_file(&sig_file);
+    content: &[ReleaseContent],
+) -> Result<Vec<StagedFile>, String> {
+    let current_os = std::env::consts::OS;
+    let mut staged: Vec<StagedFile> = Vec::new();
 
-    let download_and_verify = async {
-        download(handle, &file.url, &temp_file, file_count, file_index as u64).await?;
+    let content_for_this_os = content
+        .iter()
+        .filter(|c| c.platforms.iter().any(|platform| platform == current_os));
 
-        if let Some(sig_url) = &file.sig_url {
-            emit_progress(handle, "verifying", (file_index + 1) as u64, file_count);
+    for c in content_for_this_os {
+        let file_count = c.files.len() as u64;
+        for (index, file) in c.files.iter().enumerate() {
+            let staged_file = StagedFile::new(temp_path, uuid, staged.len(), &file.file_type);
+            staged_file.delete_from_disk();
 
-            // Download sig file (don't pass app so it doesn't emit an update)
-            download(None, sig_url, &sig_file, 0, 0).await?;
+            let result = download_and_verify(handle, file, &staged_file, index as u64, file_count).await;
+            staged.push(staged_file);
 
-            let pk_box = PublicKeyBox::from_string(YARG_PUB_KEY).unwrap();
-            let pk = pk_box.into_public_key().unwrap();
-
-            let sig_box = SignatureBox::from_file(&sig_file).map_err(|e| {
-                format!("Invalid signature file! Try reinstalling. If it keeps failing, let us know ASAP!\n{:?}", e)
-            })?;
-
-            let zip_file = File::open(&temp_file).map_err(|e| {
-                format!("Failed to open zip while verifying.\n{:?}", e)
-            })?;
-            minisign::verify(&pk, &sig_box, zip_file, true, false, false).map_err(|_| {
-                "Failed to verify downloaded zip file! Try reinstalling. If it keeps failing, let us know ASAP!".to_string()
-            })?;
+            if let Err(e) = result {
+                delete_staged_files(&staged);
+                return Err(e);
+            }
         }
-
-        Ok::<(), String>(())
-    };
-
-    if let Err(e) = download_and_verify.await {
-        let _ = fs::remove_file(&temp_file);
-        let _ = fs::remove_file(&sig_file);
-        return Err(e);
     }
 
-    Ok((temp_file, file.file_type.clone()))
+    Ok(staged)
 }
 
-fn ensure_tag_file_writable(tag_file: &std::path::Path) -> Result<(), String> {
+fn ensure_tag_file_writable(tag_file: &Path) -> Result<(), String> {
     let tag_error = |e: std::io::Error| format!("Failed to write tag file.\n{:?}", e);
 
     if tag_file.exists() {
@@ -308,6 +353,41 @@ fn ensure_tag_file_writable(tag_file: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+fn replace_installation(install_path: &Path, staging_path: &Path) -> Result<(), String> {
+    if install_path.exists() {
+        fs::remove_dir_all(install_path)
+            .map_err(|e| format!("Failed to remove old installation.\n{:?}", e))?;
+    }
+
+    fs::rename(staging_path, install_path)
+        .map_err(|e| format!("Failed to move new installation into place.\n{:?}", e))
+}
+
+fn install_staged_files(
+    handle: Option<&AppHandle>,
+    profile_path: &Path,
+    staging_path: &Path,
+    staged: &[StagedFile],
+    tag: &str,
+) -> Result<(), String> {
+    clear_folder(staging_path)?;
+
+    let file_count = staged.len() as u64;
+    for (index, staged_file) in staged.iter().enumerate() {
+        emit_progress(handle, "installing", index as u64 + 1, file_count);
+        staged_file.extract_to(staging_path)?;
+    }
+
+    let tag_file = profile_path.join("tag.txt");
+    ensure_tag_file_writable(&tag_file)?;
+
+    replace_installation(&profile_path.join("installation"), staging_path)?;
+
+    fs::write(&tag_file, tag).map_err(|e| format!("Failed to write tag file.\n{:?}", e))
+}
+
+/// The existing install is only replaced once every file has downloaded,
+/// verified and extracted, so any failure leaves the previous install intact.
 async fn download_and_install_inner(
     handle: Option<&AppHandle>,
     profile_path: &str,
@@ -316,93 +396,26 @@ async fn download_and_install_inner(
     temp_path: &str,
     content: Vec<ReleaseContent>,
 ) -> Result<(), String> {
-    // Download and verify every file into temp first. The existing install
-    // is only touched once everything is ready to be extracted, so a
-    // failed download or verification leaves the previous install intact.
-    let current_os = std::env::consts::OS.to_string();
-    let mut staged: Vec<(PathBuf, String)> = Vec::new();
-
-    for c in content {
-        if !c.platforms.contains(&current_os) {
-            continue;
-        }
-
-        let file_count = c.files.len() as u64;
-        for (index, file) in c.files.iter().enumerate() {
-            match stage_release_file(handle, uuid, temp_path, staged.len(), file, index, file_count).await {
-                Ok(staged_file) => staged.push(staged_file),
-                Err(e) => {
-                    remove_staged_temp_files(&staged);
-                    return Err(e);
-                }
-            }
-        }
-    }
+    let staged = download_release_files(handle, uuid, temp_path, &content).await?;
 
     if staged.is_empty() {
         return Err(format!(
             "No downloadable content found for this platform (`{}`).",
-            current_os
+            std::env::consts::OS
         ));
     }
 
-    let mut staging_path = PathBuf::from(profile_path);
-    staging_path.push("installation.staging");
-    if let Err(e) = clear_folder(&staging_path) {
-        remove_staged_temp_files(&staged);
-        return Err(e);
-    }
+    let profile_path = Path::new(profile_path);
+    let staging_path = profile_path.join("installation.staging");
 
-    for (index, (temp_file, file_type)) in staged.iter().enumerate() {
-        emit_progress(handle, "installing", (index + 1) as u64, staged.len() as u64);
+    let result = install_staged_files(handle, profile_path, &staging_path, &staged, tag);
 
-        let result = if file_type == "zip" {
-            extract(temp_file, &staging_path)
-        } else if file_type == "7z" {
-            extract_7z(temp_file, &staging_path)
-        } else if file_type == "encrypted" {
-            extract_encrypted(temp_file, &staging_path)
-        } else {
-            Err("Unhandled release file type.".to_string())
-        };
-
-        if let Err(e) = result {
-            let _ = fs::remove_dir_all(&staging_path);
-            remove_staged_temp_files(&staged);
-            return Err(e);
-        }
-    }
-
-    let mut tag_file = PathBuf::from(profile_path);
-    tag_file.push("tag.txt");
-    if let Err(e) = ensure_tag_file_writable(&tag_file) {
+    delete_staged_files(&staged);
+    if result.is_err() {
         let _ = fs::remove_dir_all(&staging_path);
-        remove_staged_temp_files(&staged);
-        return Err(e);
     }
 
-    // Everything extracted cleanly, so swap the staging folder into place
-    // and only then mark this version as installed.
-    let mut install_path = PathBuf::from(profile_path);
-    install_path.push("installation");
-    if install_path.exists() {
-        if let Err(e) = fs::remove_dir_all(&install_path) {
-            let _ = fs::remove_dir_all(&staging_path);
-            remove_staged_temp_files(&staged);
-            return Err(format!("Failed to remove old installation.\n{:?}", e));
-        }
-    }
-    if let Err(e) = fs::rename(&staging_path, &install_path) {
-        let _ = fs::remove_dir_all(&staging_path);
-        remove_staged_temp_files(&staged);
-        return Err(format!("Failed to move new installation into place.\n{:?}", e));
-    }
-
-    remove_staged_temp_files(&staged);
-
-    fs::write(&tag_file, tag).map_err(|e| format!("Failed to write tag file.\n{:?}", e))?;
-
-    Ok(())
+    result
 }
 
 #[tauri::command(async)]

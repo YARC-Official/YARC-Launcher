@@ -1,4 +1,4 @@
-import { TaskPayload } from "@app/tasks/payload";
+import { TaskPayload, calculatePayloadPercentage } from "@app/tasks/payload";
 
 interface Props {
     payload?: TaskPayload;
@@ -33,16 +33,16 @@ interface ProgressProps {
 }
 
 const ProgressDownloading: React.FC<ProgressProps> = ({ payload, fullMode }: ProgressProps) => {
-    // total is 0 when the server doesn't report the file size up front
-    const percentage = payload.total > 0
-        ? `${((payload.current / payload.total) * 100).toFixed(0)}%`
-        : undefined;
+    const percentage = calculatePayloadPercentage(payload);
+    if (percentage === undefined) {
+        return <span>Downloading</span>;
+    }
 
     return <span>
         {fullMode &&
             "Downloading "
         }
-        {percentage ?? (fullMode ? undefined : "Downloading")}
+        {percentage.toFixed(0)}%
     </span>;
 };
 
