@@ -30,7 +30,7 @@ export interface ProfileState {
 
     downloadAndInstall: () => Promise<void>,
     uninstall: () => Promise<void>,
-    launch: () => Promise<void>,
+    launch: () => Promise<boolean>,
     openInstallFolder: () => Promise<void>,
     deleteProfile: () => Promise<void>,
 }
@@ -103,13 +103,10 @@ export const useProfileState = (profileUUID: string): ProfileState => {
         },
         launch: async () => {
             if (loading || activeProfile.profile.type === "setlist" || activeProfile.profile.type === "venue") {
-                return;
+                return false;
             }
 
-            activeProfile.lastPlayed = new Date().toISOString();
-            await profiles.updateProfile(activeProfile);
-
-            await launch(activeProfile, profilePath);
+            return await launch(activeProfile, profilePath);
         },
         openInstallFolder: async () => {
             if (loading) {

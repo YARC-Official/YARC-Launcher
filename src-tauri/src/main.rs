@@ -5,17 +5,19 @@ mod types;
 mod utils;
 
 use std::{
+    ffi::OsStr,
     fs::{self, File},
-    path::PathBuf,
+    net::{TcpStream, ToSocketAddrs},
+    path::{Component, Path, PathBuf},
     process::Command,
-    sync::{LazyLock, Mutex},
+    sync::{mpsc, LazyLock, Mutex},
+    time::Duration,
 };
 
 use tempfile::NamedTempFile;
 use clap::Parser;
 use directories::BaseDirs;
 use minisign::{PublicKeyBox, SignatureBox};
-use online::check;
 use tauri::{AppHandle, Emitter, Manager};
 use types::*;
 use utils::*;
@@ -23,6 +25,10 @@ use utils::*;
 const YARG_PUB_KEY: &str = "untrusted comment: minisign public key C26EBBBEC4C1DB81
 RWSB28HEvrtuwvPn3pweVBodgVi/d+UH22xDsL3K8VBgeRqaIrDdTvps
 ";
+
+const CONNECTIVITY_CHECK_ADDRS: [&str; 2] =
+    ["clients3.google.com:80", "detectportal.firefox.com:80"];
+const CONNECTIVITY_CHECK_TIMEOUT: Duration = Duration::from_secs(7);
 
 static COMMAND_LINE_ARG_LAUNCH: LazyLock<Mutex<Option<String>>> =
     LazyLock::new(|| Mutex::new(None));
@@ -121,10 +127,22 @@ fn is_dir_empty(path: String) -> bool {
 
 #[tauri::command(async)]
 fn is_connected_to_internet() -> bool {
-    match check(Some(7)) {
-        Ok(()) => true,
-        Err(_) => false,
+    let (sender, results) = mpsc::channel();
+    for addr in CONNECTIVITY_CHECK_ADDRS {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(can_connect(addr));
+        });
     }
+    drop(sender);
+
+    results.into_iter().any(|connected| connected)
+}
+
+fn can_connect(addr: &str) -> bool {
+    addr.to_socket_addrs().is_ok_and(|mut resolved| {
+        resolved.any(|addr| TcpStream::connect_timeout(&addr, CONNECTIVITY_CHECK_TIMEOUT).is_ok())
+    })
 }
 
 #[tauri::command(async)]
@@ -339,54 +357,98 @@ fn uninstall_profile(profile_path: String) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+fn resolve_executable_path(install_dir: &Path, exec_path: &str) -> Option<PathBuf> {
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for component in Path::new(exec_path).components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+
+    let mut resolved = install_dir.to_path_buf();
+    resolved.extend(parts);
+
+    let left_install_dir = !resolved.starts_with(install_dir);
+    if left_install_dir || links_outside(install_dir, &resolved) {
+        return None;
+    }
+
+    Some(resolved)
+}
+
+fn links_outside(dir: &Path, path: &Path) -> bool {
+    match (fs::canonicalize(dir), fs::canonicalize(path)) {
+        (Ok(real_dir), Ok(real_path)) => !real_path.starts_with(real_dir),
+        _ => false,
+    }
+}
+
+const LAUNCH_FAILED_MESSAGE: &str = "Failed to launch profile! Is the executable installed?";
+
+#[tauri::command(async)]
 fn launch_profile(
     profile_path: String,
     exec_path: String,
     use_obs_vkcapture: bool,
     arguments: Vec<String>,
 ) -> Result<(), String> {
-    let mut path = PathBuf::from(&profile_path);
-    path.push("installation");
-    path.push(exec_path);
+    let install_dir = Path::new(&profile_path).join("installation");
+    let path = resolve_executable_path(&install_dir, &exec_path).ok_or(
+        "Failed to launch profile! The executable path points outside the install folder.",
+    )?;
 
     if cfg!(target_os = "macos") {
-        // Find the path to the .app bundle
-        let app_path = path
-            .ancestors()
-            .find(|p| p.extension().is_some_and(|ext| ext == "app"))
-            .unwrap_or(path.as_path());
-
-        Command::new("open")
-            .arg(app_path)
-            .arg("--args")
-            .args(&arguments)
-            .spawn()
-            .map_err(|e| format!(
-                "Failed to launch profile! Is the executable installed?\n{:?}", e
-            ))?;
-    } else if !use_obs_vkcapture {
-        let mut child = Command::new(path)
-            .args(arguments)
-            .env_remove("LD_LIBRARY_PATH")
-            .spawn()
-            .map_err(|e| {
-                format!(
-                    "Failed to launch profile! Is the executable installed?\n{:?}",
-                    e
-                )
-            })?;
-        std::thread::spawn(move || { let _ = child.wait(); });
+        open_macos_app(&path, &arguments)
+    } else if use_obs_vkcapture {
+        let mut command = Command::new("obs-gamecapture");
+        command.arg(path_to_string(path)?).args(arguments);
+        let failure_message =
+            format!("{LAUNCH_FAILED_MESSAGE} Is obs-vkcapture installed and pathed?");
+        start_game(command, &failure_message)
     } else {
-        let path_str = path_to_string(path)?;
-
-        let mut child = Command::new("obs-gamecapture")
-            .args([path_str].iter().chain(&arguments))
-            .env_remove("LD_LIBRARY_PATH")
-            .spawn()
-            .map_err(|e| format!("Failed to launch profile! Is the executable installed? Is obs-vkcapture installed and pathed?\n{:?}", e))?;
-        std::thread::spawn(move || { let _ = child.wait(); });
+        let mut command = Command::new(path);
+        command.args(arguments);
+        start_game(command, LAUNCH_FAILED_MESSAGE)
     }
+}
+
+fn open_macos_app(executable: &Path, arguments: &[String]) -> Result<(), String> {
+    let app_bundle = executable
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|ext| ext == "app"))
+        .unwrap_or(executable);
+
+    let output = Command::new("open")
+        .arg(app_bundle)
+        .arg("--args")
+        .args(arguments)
+        .output()
+        .map_err(|e| format!("{LAUNCH_FAILED_MESSAGE}\n{e:?}"))?;
+
+    if !output.status.success() {
+        let reason = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("{LAUNCH_FAILED_MESSAGE}\n{}", reason.trim()));
+    }
+
+    Ok(())
+}
+
+fn start_game(mut command: Command, failure_message: &str) -> Result<(), String> {
+    let mut child = command
+        .env_remove("LD_LIBRARY_PATH")
+        .spawn()
+        .map_err(|e| format!("{failure_message}\n{e:?}"))?;
+
+    std::thread::spawn(move || { let _ = child.wait(); });
 
     Ok(())
 }
@@ -475,8 +537,59 @@ fn main() {
 
 #[cfg(test)]
 mod t {
+    use std::path::PathBuf;
+
     #[test]
     fn test_msvcp_installed() {
         println!("{}", super::is_msvcp_install_required());
+    }
+
+    #[test]
+    fn executable_path_inside_install_folder_resolves() {
+        let install = PathBuf::from("profile").join("installation");
+        assert_eq!(
+            super::resolve_executable_path(&install, "./YARG.exe").unwrap(),
+            install.join("YARG.exe")
+        );
+        assert_eq!(
+            super::resolve_executable_path(&install, "./YARG.app/Contents/MacOS/YARG").unwrap(),
+            install.join("YARG.app").join("Contents").join("MacOS").join("YARG")
+        );
+        assert_eq!(
+            super::resolve_executable_path(&install, "sub/../YARG.exe").unwrap(),
+            install.join("YARG.exe")
+        );
+    }
+
+    #[test]
+    fn executable_path_escaping_install_folder_is_refused() {
+        let install = PathBuf::from("profile").join("installation");
+        for escaping in [
+            "../sentinel.exe",
+            "sub/../../sentinel.exe",
+            "/sentinel.exe",
+            "",
+            ".",
+        ] {
+            assert!(
+                super::resolve_executable_path(&install, escaping).is_none(),
+                "must refuse: {escaping:?}"
+            );
+        }
+        if cfg!(windows) {
+            for escaping in [
+                r"C:\sentinel.exe",
+                r"C:sentinel.exe",
+                r"\\share\sentinel.exe",
+                "./C:sentinel.exe",
+                "sub/C:sentinel.exe",
+                "sub/C:/sentinel.exe",
+            ] {
+                assert!(
+                    super::resolve_executable_path(&install, escaping).is_none(),
+                    "must refuse: {escaping:?}"
+                );
+            }
+        }
     }
 }

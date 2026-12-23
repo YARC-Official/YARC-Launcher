@@ -141,9 +141,11 @@ const LoadingScreen: React.FC<Props> = (props: Props) => {
                         const profile = profileStore.getProfileByUUID(launchOption);
                         if (profile) {
                             const path = await getPathForProfile(directories, profile);
-                            await launch(profile, path);
+                            const launched = await launch(profile, path);
 
-                            appWindow.close();
+                            if (launched) {
+                                appWindow.close();
+                            }
                         } else {
                             showErrorDialog("Invalid profile specified: " + launchOption);
                         }

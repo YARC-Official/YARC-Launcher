@@ -150,7 +150,11 @@ export function LaunchButton({ profileState }: Props) {
                 }, 10 * 1000);
             }
 
-            await launch();
+            const launched = await launch();
+            if (!launched) {
+                clearTimeout(launchTimeoutRef.current);
+                setLaunching(false);
+            }
         }}>
             {profile.type === "application" &&
                 <>
