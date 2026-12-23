@@ -33,19 +33,23 @@ function AppProfile() {
     }, [uuid]);
 
     const profileState = useProfileState(uuid);
+    const activeProfile = profileState.activeProfile;
+
+    const settings = settingsOpen &&
+        <AppSettings key={uuid} activeProfile={activeProfile} setSettingsOpen={setSettingsOption} />;
+
     if (profileState.loading) {
-        return <></>;
+        return <main className={styles.main}>
+            {settings}
+        </main>;
     }
 
-    const activeProfile = profileState.activeProfile;
     const profile = activeProfile.profile;
 
     const metadata = localizeMetadata(profile, "en-US");
 
     return <main className={styles.main}>
-        {settingsOpen &&
-            <AppSettings activeProfile={activeProfile} setSettingsOpen={setSettingsOption} />
-        }
+        {settings}
 
         <div className={styles.bannerContainer}
             style={{"--bannerBack": `url(${processAssetUrl(metadata.bannerBackUrl)})`} as React.CSSProperties}>

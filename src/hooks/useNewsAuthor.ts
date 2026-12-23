@@ -1,3 +1,4 @@
+import { fetchOk } from "@app/utils/fetch";
 import { useQuery } from "@tanstack/react-query";
 
 export interface AuthorData {
@@ -9,8 +10,8 @@ export interface AuthorData {
 export const useNewsAuthorSettings = (authorId: string) => { 
     return {
         queryKey: ["NewsAuthor", authorId],
-        queryFn: async (): Promise<AuthorData> => await fetch(
-            `${import.meta.env.VITE_NEWS_SERVER_URL}/authors/${authorId}.json`)
+        queryFn: async (): Promise<AuthorData> => await fetchOk(
+            `${import.meta.env.VITE_NEWS_SERVER_URL}/authors/${authorId}.json`, "news author")
             .then(res => res.json())
     };
 };

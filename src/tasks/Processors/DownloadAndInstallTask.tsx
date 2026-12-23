@@ -9,6 +9,7 @@ import ProfileIcon from "@app/components/ProfileIcon";
 
 export class DownloadAndInstallTask extends BaseTask implements IBaseTask {
     onFinish?: () => void;
+    isUninstall = false;
 
     tempPath: string;
 

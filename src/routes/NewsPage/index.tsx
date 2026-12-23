@@ -18,7 +18,7 @@ function NewsPage() {
     const { md } = useParams();
     if (!md) return <></>;
 
-    const { data, error } = useNewsArticle(md);
+    const { data, error, isLoading } = useNewsArticle(md);
     const navigate = useNavigate();
 
     const article = matter(data || "");
@@ -31,6 +31,7 @@ function NewsPage() {
 
     const video = articleData?.video ? urlParser.parse(articleData.video) : undefined;
 
+    if (isLoading) return "Loading...";
     if (error) return `An error has occurred: ${error}`;
 
     return <>

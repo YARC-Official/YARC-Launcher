@@ -1,3 +1,4 @@
+import { fetchOk } from "@app/utils/fetch";
 import { useQuery } from "@tanstack/react-query";
 
 export interface Article {
@@ -13,8 +14,8 @@ export const useNewsArticle = (md: string) => {
     return useQuery({
         queryKey: ["NewsArticle", md],
         gcTime: 60 * 60 * 1000,
-        queryFn: async () => await fetch(
-            `${import.meta.env.VITE_NEWS_SERVER_URL}/articles/${md}.md`)
+        queryFn: async () => await fetchOk(
+            `${import.meta.env.VITE_NEWS_SERVER_URL}/articles/${md}.md`, "news article")
             .then(res => res.text())
     });
 };

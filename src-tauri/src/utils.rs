@@ -37,7 +37,16 @@ pub fn path_to_string(p: PathBuf) -> Result<String, String> {
 }
 
 pub fn clear_folder(path: &Path) -> Result<(), String> {
-    std::fs::remove_dir_all(path).ok();
+    if let Err(e) = std::fs::remove_dir_all(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!(
+                "Failed to clear folder `{}`.\n{:?}",
+                path.to_string_lossy(),
+                e
+            ));
+        }
+    }
+
     std::fs::create_dir_all(path).map_err(|e| {
         format!(
             "Failed to re-create folder `{}`.\n{:?}",

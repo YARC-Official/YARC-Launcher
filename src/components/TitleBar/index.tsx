@@ -3,6 +3,7 @@ import styles from "./TitleBar.module.css";
 import { CloseIcon, MinimizeIcon, RefreshIcon } from "@app/assets/Icons";
 import { TryCloseDialog } from "@app/dialogs/Dialogs/TryCloseDialog";
 import { useCurrentTask } from "@app/tasks";
+import QueueStore from "@app/tasks/queue";
 import { createAndShowDialog } from "@app/dialogs";
 import YARCLogo from "@app/assets/YARCLong.svg?react";
 import { useEffect, useState } from "react";
@@ -20,19 +21,25 @@ const TitleBar: React.FC = () => {
         })();
     }, []);
 
-    async function tryClose() {
-        // If there is no download, just close
-        if (!currentTask?.startedAt) {
-            appWindow.close();
-            return;
-        }
+    useEffect(() => {
+        const unlisten = appWindow.onCloseRequested(async (event) => {
+            // If there is no download, just close
+            if (!QueueStore.firstTask()?.startedAt) {
+                return;
+            }
 
-        // If there is one, show alert
-        const output = await createAndShowDialog(TryCloseDialog);
-        if (output === "close") {
-            appWindow.close();
-        }
-    }
+            // If there is one, show alert
+            event.preventDefault();
+            const output = await createAndShowDialog(TryCloseDialog);
+            if (output === "close") {
+                await appWindow.destroy();
+            }
+        });
+
+        return () => {
+            unlisten.then(stopListening => stopListening());
+        };
+    }, []);
 
     return <div data-tauri-drag-region className={styles.titleBar}>
         <div className={styles.title}>
@@ -57,7 +64,7 @@ const TitleBar: React.FC = () => {
             <div onClick={() => appWindow.minimize()} className={styles.control}>
                 <MinimizeIcon />
             </div>
-            <div onClick={() => tryClose()} className={styles.control}>
+            <div onClick={() => appWindow.close()} className={styles.control}>
                 <CloseIcon />
             </div>
         </div>
