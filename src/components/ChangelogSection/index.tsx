@@ -11,7 +11,7 @@ interface Props {
 
 const ChangelogSection: React.FC<Props> = ({ startingEntries }: Props) => {
     const offlineStatus = useOfflineStatus();
-    const queries = useNightlyReleases();
+    const { releases, isLoading, isError } = useNightlyReleases();
     const [displayCount, setDisplayCount] = useState(startingEntries ? startingEntries : 4);
 
     if (offlineStatus.isOffline) {
@@ -20,9 +20,6 @@ const ChangelogSection: React.FC<Props> = ({ startingEntries }: Props) => {
         </div>;
     }
 
-    const isLoading = queries.some(q => q.isLoading);
-    const isError = queries.some(q => q.isError);
-
     if (isLoading) {
         return "Loading...";
     }
@@ -30,10 +27,6 @@ const ChangelogSection: React.FC<Props> = ({ startingEntries }: Props) => {
     if (isError) {
         return "An error has occurred while fetching nightly releases.";
     }
-
-    const releases = queries
-        .filter(q => q.isSuccess && q.data)
-        .map(q => q.data!);
 
     if (releases.length === 0) {
         return null;

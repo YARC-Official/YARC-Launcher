@@ -3,6 +3,8 @@ import { ActiveProfile, GraphicsApi, Profile, Version, VersionList } from "./typ
 import { v4 as createUUID } from "uuid";
 import { settingsManager } from "@app/settings";
 import { showErrorDialog } from "@app/dialogs";
+import { fetchOk } from "@app/utils/fetch";
+import { getErrorMessage } from "@app/utils/errors";
 
 export interface ProfileStore {
     activeProfiles: ActiveProfile[],
@@ -28,32 +30,21 @@ export const useProfileStore = create<ProfileStore>()((set, get) => ({
 
     activateProfilesFromSettings: async (offline: boolean) => {
         const activeProfiles = settingsManager.getCache("activeProfiles");
-        let errored = false;
+        const failures: string[] = [];
 
         if (!offline) {
-            // Attempt to update the profiles
-            for (const profile of activeProfiles) {
-                const newProfile = await tryFetchProfile(profile.originalUrl);
+            // Attempt to update the profiles together with their versions
+            await Promise.all(activeProfiles.map(async (profile) => {
+                try {
+                    const newProfile = await fetchProfile(profile.originalUrl);
+                    const newVersion = await fetchVersion(newProfile, profile.selectedVersion);
 
-                if (newProfile === undefined) {
-                    errored = true;
-                    continue;
+                    profile.profile = newProfile;
+                    profile.version = newVersion;
+                } catch (e) {
+                    failures.push(`${profile.displayName ?? profile.profile.metadata.name}: ${getErrorMessage(e)}`);
                 }
-
-                profile.profile = newProfile;
-            }
-
-            // Attempt to update versions
-            for (const profile of activeProfiles) {
-                const newVersion = await tryFetchVersion(profile.profile, profile.selectedVersion);
-
-                if (newVersion === undefined) {
-                    errored = true;
-                    continue;
-                }
-
-                profile.version = newVersion;
-            }
+            }));
         }
 
         // Older profile without graphicsAPI setting
@@ -69,8 +60,8 @@ export const useProfileStore = create<ProfileStore>()((set, get) => ({
 
         await settingsManager.set("activeProfiles", activeProfiles);
 
-        if (errored) {
-            showErrorDialog("One or more active application/setlist profiles could not be fetched! Do they still exist?");
+        if (failures.length > 0) {
+            showErrorDialog("One or more active application/setlist profiles could not be fetched! Do they still exist? " + failures.join(" "));
         }
     },
     activateProfile: async (profileUrl: string) => {
@@ -137,67 +128,55 @@ export const useProfileStore = create<ProfileStore>()((set, get) => ({
 
 export async function tryFetchProfile(profileUrl: string): Promise<Profile | undefined> {
     try {
-        const response = await fetch(profileUrl);
-        if (!response.ok) {
-            throw new Error(`Failed to fetch profile! Response status: ${response.status}`);
-        }
-
-        // TODO: Schema
-        const json = await response.json();
-        return json;
+        return await fetchProfile(profileUrl);
     } catch (e) {
-        showErrorDialog(e as string);
+        showErrorDialog(getErrorMessage(e));
         return;
     }
 }
 
+async function fetchProfile(profileUrl: string): Promise<Profile> {
+    const response = await fetchOk(profileUrl, "profile");
+
+    // TODO: Schema
+    return await response.json();
+}
+
 export async function tryFetchVersion(profile: Profile, overrideVersion?: string): Promise<Version | undefined> {
+    try {
+        return await fetchVersion(profile, overrideVersion);
+    } catch (e) {
+        showErrorDialog(getErrorMessage(e));
+        return;
+    }
+}
+
+async function fetchVersion(profile: Profile, overrideVersion?: string): Promise<Version> {
     if (profile.version.type === "embedded") {
         return profile.version.version;
     }
 
-    try {
-        let versionUrl: string;
-        if (profile.version.type === "list") {
-            const response = await fetch(profile.version.listUrl);
-            if (!response.ok) {
-                throw new Error(`Failed to fetch version list! Response status: ${response.status}`);
-            }
-
-            // TODO: Schema
-            const list: VersionList = await response.json();
-
-            if (list.length === 0) {
-                throw new Error("Profile has an empty version list!");
-            }
-
-            // Pick either the latest version, or attempt to pick from the overridden version
-            if (overrideVersion !== undefined) {
-                const found = list.find(i => i.uuid === overrideVersion);
-                if (found !== undefined) {
-                    versionUrl = found.url;
-                } else {
-                    versionUrl = list[0].url;
-                }
-            } else {
-                versionUrl = list[0].url;
-            }
-        } else if (profile.version.type === "url") {
-            versionUrl = profile.version.releaseUrl;
-        } else {
-            throw new Error("Unhandled version type!");
-        }
-
-        const response = await fetch(versionUrl);
-        if (!response.ok) {
-            throw new Error(`Failed to fetch version! Response status: ${response.status}`);
-        }
+    let versionUrl: string;
+    if (profile.version.type === "list") {
+        const response = await fetchOk(profile.version.listUrl, "version list");
 
         // TODO: Schema
-        const json = await response.json();
-        return json;
-    } catch (e) {
-        showErrorDialog(e as string);
-        return;
+        const list: VersionList = await response.json();
+
+        if (list.length === 0) {
+            throw new Error("Profile has an empty version list!");
+        }
+
+        // Pick either the latest version, or attempt to pick from the overridden version
+        versionUrl = (list.find(i => i.uuid === overrideVersion) ?? list[0]).url;
+    } else if (profile.version.type === "url") {
+        versionUrl = profile.version.releaseUrl;
+    } else {
+        throw new Error("Unhandled version type!");
     }
+
+    const response = await fetchOk(versionUrl, "version");
+
+    // TODO: Schema
+    return await response.json();
 }

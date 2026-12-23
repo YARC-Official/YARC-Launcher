@@ -30,6 +30,12 @@ const NewsSection: React.FC<Props> = ({ categoryFilter, startingEntries }: Props
     }
 
     if (isSuccess) {
+        const articles = data.articles.filter(i => {
+            // Filter out everything that doesn't meet the filter
+            if (!categoryFilter) return true;
+            return i.category === categoryFilter;
+        });
+
         return <div className={styles.container}>
             <div className={styles.headerContainer}>
                 <div className={styles.headerText}>
@@ -37,13 +43,11 @@ const NewsSection: React.FC<Props> = ({ categoryFilter, startingEntries }: Props
                 </div>
             </div>
             {
-                data.articles.filter(i => {
-                    // Filter out everything that doesn't meet the filter
-                    if (!categoryFilter) return true;
-                    return i.category === categoryFilter;
-                }).slice(0, displayCount).map(article => <NewsEntry article={article} key={article.md} />)
+                articles.slice(0, displayCount).map(article => <NewsEntry article={article} key={article.md} />)
             }
-            <div className={styles.loadMore} onClick={() => setDisplayCount(displayCount + 4)}>Load More...</div>
+            {articles.length > displayCount &&
+                <div className={styles.loadMore} onClick={() => setDisplayCount(displayCount + 4)}>Load More...</div>
+            }
         </div>;
     }
 };

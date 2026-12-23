@@ -15,6 +15,8 @@ import {useOfflineStatus} from "@app/hooks/useOfflineStatus";
 import {checkMsvc} from "@app/utils/checkMsvc";
 import {TaskPayload} from "@app/tasks/payload";
 import PayloadProgress from "@app/components/PayloadProgress";
+import {showErrorDialog} from "@app/dialogs";
+import {getErrorMessage} from "@app/utils/errors";
 
 export enum OnboardingStep {
     // LANGUAGE = 0,
@@ -45,7 +47,7 @@ const Onboarding: React.FC<Props> = (props: Props) => {
     const [downloadEmpty, setDownloadEmpty] = useState<boolean>(true);
     const [downloadWritable, setDownloadWritable] = useState<boolean>(true);
 
-    const [profileUrls, setProfileUrls] = useState<string[]>([]);
+    const [profileUrls, setProfileUrls] = useState<string[] | undefined>(undefined);
 
     // If the user is attempting to change the install path, they would have active profiles
     const hasActiveProfiles = settingsManager.getCache("activeProfiles").length > 0;
@@ -114,12 +116,21 @@ const Onboarding: React.FC<Props> = (props: Props) => {
 
         setLoading(true);
 
-        settingsManager.setCache("downloadLocation", downloadLocation);
-        settingsManager.setCache("onboardingCompleted", true);
-        await settingsManager.syncCache();
+        try {
+            await directories.setDirs(downloadLocation);
+            directories = useDirectories.getState();
+            if (directories.downloadLocationInvalid) {
+                throw directories.lastError;
+            }
 
-        await directories.setDirs(downloadLocation);
-        directories = useDirectories.getState();
+            settingsManager.setCache("downloadLocation", downloadLocation);
+            settingsManager.setCache("onboardingCompleted", true);
+            await settingsManager.syncCache();
+        } catch (e) {
+            showErrorDialog(`The download location could not be set up. ${getErrorMessage(e)}`);
+            setLoading(false);
+            return;
+        }
 
         // If the user has old stuff installed, remove those
         try {
@@ -132,7 +143,7 @@ const Onboarding: React.FC<Props> = (props: Props) => {
         }
 
         if (!hasActiveProfiles) {
-            for (const url of profileUrls) {
+            for (const url of profileUrls ?? []) {
                 const uuid = await useProfileStore.getState().activateProfile(url);
                 if (uuid === undefined) {
                     continue;
