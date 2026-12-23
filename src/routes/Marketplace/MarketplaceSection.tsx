@@ -5,9 +5,11 @@ import { useOverflow } from "use-overflow";
 
 type Props = React.PropsWithChildren<{
     name: string,
+    onAddAll?: () => void,
+    isAddAllDisabled?: boolean,
 }>;
 
-const MarketplaceSection: React.FC<Props> = ({ name, children }: Props) => {
+const MarketplaceSection: React.FC<Props> = ({ name, children, onAddAll, isAddAllDisabled }: Props) => {
     const listRef = useRef<HTMLDivElement>(null);
     const { refXOverflowing: listOverflowing } = useOverflow(listRef);
 
@@ -23,16 +25,23 @@ const MarketplaceSection: React.FC<Props> = ({ name, children }: Props) => {
             <div className={styles.left}>
                 {name}
             </div>
-            {(expanded || listOverflowing) &&
-                <Button color={ButtonColor.LIGHT} rounded onClick={() => setExpanded(!expanded)}>
-                    {!expanded &&
-                        "More"
-                    }
-                    {expanded &&
-                        "Less"
-                    }
-                </Button>
-            }
+            <div className={styles.right}>
+                {onAddAll &&
+                    <Button color={ButtonColor.GREEN} rounded onClick={onAddAll} disabled={isAddAllDisabled}>
+                        Add All
+                    </Button>
+                }
+                {(expanded || listOverflowing) &&
+                    <Button color={ButtonColor.LIGHT} rounded onClick={() => setExpanded(!expanded)}>
+                        {!expanded &&
+                            "More"
+                        }
+                        {expanded &&
+                            "Less"
+                        }
+                    </Button>
+                }
+            </div>
         </div>
         <div className={styles.list} ref={listRef}>
             {children}

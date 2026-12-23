@@ -116,6 +116,12 @@
     text-transform: uppercase;
 }
 
+.section > .title > .right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
 .section > .list {
     --item-width: 450px;
 
