@@ -70,7 +70,7 @@ export function LaunchButton({ profileState }: Props) {
         } else {
             return <Button color={ButtonColor.YELLOW} rounded border>
                 <InstallingIcon />
-                In Queue
+                {currentTask.isUninstall && currentTask.startedAt ? "Uninstalling" : "In Queue"}
             </Button>;
         }
     }
@@ -150,7 +150,11 @@ export function LaunchButton({ profileState }: Props) {
                 }, 10 * 1000);
             }
 
-            await launch();
+            const launched = await launch();
+            if (!launched) {
+                clearTimeout(launchTimeoutRef.current);
+                setLaunching(false);
+            }
         }}>
             {profile.type === "application" &&
                 <>

@@ -1,6 +1,6 @@
 import Button, { ButtonColor } from "@app/components/Button";
 import styles from "./AppSettings.module.css";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ActiveProfile, GraphicsApi, VersionInfoList, VersionList } from "@app/profiles/types";
 import { localizeMetadata } from "@app/profiles/utils";
 import { tryFetchVersion, useProfileStore } from "@app/profiles/store";
@@ -13,6 +13,7 @@ import { createAndShowDialog, showErrorDialog } from "@app/dialogs";
 import { distanceFromToday } from "@app/utils/timeFormat";
 import { OldVersionDialog } from "@app/dialogs/Dialogs/OldVersionDialog";
 import { OS, getOS } from "@app/utils/os";
+import { fetchOk } from "@app/utils/fetch";
 
 interface VersionListProps {
     activeProfile: ActiveProfile,
@@ -28,7 +29,7 @@ const VersionListComp: React.FC<VersionListProps> = ({ activeProfile, selectedVe
         enabled: activeProfile.profile.version.type === "list" && !offlineStatus.isOffline,
         queryKey: ["VersionList", activeProfile.profile.uuid],
         queryFn: async (): Promise<VersionList> =>
-            await fetch((activeProfile.profile.version as VersionInfoList).listUrl)
+            await fetchOk((activeProfile.profile.version as VersionInfoList).listUrl, "version list")
                 .then(res => res.json())
     });
 
@@ -44,6 +45,24 @@ const VersionListComp: React.FC<VersionListProps> = ({ activeProfile, selectedVe
         }
     };
 
+    useEffect(() => {
+        if (versionListQuery.error !== null) {
+            showErrorDialog(versionListQuery.error.message);
+        }
+    }, [versionListQuery.error]);
+
+    if (activeProfile.profile.version.type !== "list") {
+        return <span className={styles.centered}>
+            No version options for this profile...
+        </span>;
+    }
+
+    if (offlineStatus.isOffline) {
+        return <span className={styles.centered}>
+            Offline
+        </span>;
+    }
+
     if (versionListQuery.isLoading) {
         return <span className={styles.centered}>
             Loading...
@@ -52,43 +71,32 @@ const VersionListComp: React.FC<VersionListProps> = ({ activeProfile, selectedVe
 
     const versionList = versionListQuery.data;
     if (versionListQuery.isError || versionList === undefined) {
-        showErrorDialog(versionListQuery.error);
         return <span className={styles.centered}>
             Error
         </span>;
     }
 
-    if (offlineStatus.isOffline) {
-        return <span className={styles.centered}>
-            Offline
-        </span>;
-    } else if (activeProfile.profile.version.type !== "list") {
-        return <span className={styles.centered}>
-            No version options for this profile...
-        </span>;
-    } else {
-        return <>
-            <div
-                data-state={selectedVersion === undefined ? "active" : "inactive"}
-                onClick={() => setSelectedVersion(undefined)}>
+    return <>
+        <div
+            data-state={selectedVersion === undefined ? "active" : "inactive"}
+            onClick={() => setSelectedVersion(undefined)}>
 
-                <header>Latest Release ({versionList.length > 0 ? versionList[0].tag : ""})</header>
-                <div>Recommended</div>
-            </div>
-            {
-                versionList.map((i, index) =>
-                    <div
-                        data-state={selectedVersion === i.uuid ? "active" : "inactive"}
-                        key={i.uuid}
-                        onClick={async () => await selectVersion(i.uuid, index)}>
+            <header>Latest Release ({versionList.length > 0 ? versionList[0].tag : ""})</header>
+            <div>Recommended</div>
+        </div>
+        {
+            versionList.map((i, index) =>
+                <div
+                    data-state={selectedVersion === i.uuid ? "active" : "inactive"}
+                    key={i.uuid}
+                    onClick={async () => await selectVersion(i.uuid, index)}>
 
-                        <header>{i.tag}</header>
-                        <div>{distanceFromToday(i.release)}</div>
-                    </div>
-                )
-            }
-        </>;
-    }
+                    <header>{i.tag}</header>
+                    <div>{distanceFromToday(i.release)}</div>
+                </div>
+            )
+        }
+    </>;
 };
 
 interface Props {
@@ -114,6 +122,54 @@ const AppSettings: React.FC<Props> = ({ activeProfile, setSettingsOpen }: Props)
     const [obsVkcapture, setObsVkcapture] = useState<boolean>(activeProfile.useObsVkcapture);
     const [graphicsApi, setGraphicsApi] = useState<GraphicsApi>(activeProfile.graphicsApi);
     const [selectedVerison, setSelectedVersion] = useState<string | undefined>(activeProfile.selectedVersion);
+
+    const [saving, setSaving] = useState<boolean>(false);
+    const isOpenRef = useRef(false);
+    useEffect(() => {
+        isOpenRef.current = true;
+        return () => {
+            isOpenRef.current = false;
+        };
+    }, []);
+
+    const save = async () => {
+        // Update profile version
+        if (selectedVerison !== activeProfile.selectedVersion) {
+            setSaving(true);
+            const newVersion = await tryFetchVersion(activeProfile.profile, selectedVerison);
+
+            const wasDiscarded = !isOpenRef.current;
+            if (wasDiscarded) {
+                return;
+            }
+
+            setSaving(false);
+            if (newVersion === undefined) {
+                return;
+            }
+
+            activeProfile.selectedVersion = selectedVerison;
+            activeProfile.version = newVersion;
+        }
+
+        // Update display name
+        if (displayName.trim() === "") {
+            activeProfile.displayName = undefined;
+        } else if (displayName !== initalDisplayName) {
+            activeProfile.displayName = displayName;
+        }
+
+        // Update other fields
+        activeProfile.launchArguments = launchArguments;
+        activeProfile.useObsVkcapture = obsVkcapture;
+
+        // Update graphics api
+        activeProfile.graphicsApi = graphicsApi;
+
+        useProfileStore.getState().updateProfile(activeProfile);
+
+        setSettingsOpen(false);
+    };
 
     return <div className={styles.popup}>
         <div className={styles.body}>
@@ -208,36 +264,8 @@ const AppSettings: React.FC<Props> = ({ activeProfile, setSettingsOpen }: Props)
                     onClick={() => setSettingsOpen(false)}>
                     Discard Changes
                 </Button>
-                <Button color={ButtonColor.GREEN} rounded border
-                    onClick={async () => {
-                        // Update display name
-                        if (displayName !== initalDisplayName) {
-                            activeProfile.displayName = displayName;
-                        }
-
-                        // Update other fields
-                        activeProfile.launchArguments = launchArguments;
-                        activeProfile.useObsVkcapture = obsVkcapture;
-
-                        // Update graphics api
-                        activeProfile.graphicsApi = graphicsApi;
-
-                        // Update profile version
-                        if (selectedVerison !== activeProfile.selectedVersion) {
-                            activeProfile.selectedVersion = selectedVerison;
-
-                            const newVersion = await tryFetchVersion(activeProfile.profile, activeProfile.selectedVersion);
-                            if (newVersion !== undefined) {
-                                activeProfile.version = newVersion;
-                            }
-
-                            console.log(activeProfile);
-                        }
-
-                        useProfileStore.getState().updateProfile(activeProfile);
-
-                        setSettingsOpen(false);
-                    }}>
+                <Button color={ButtonColor.GREEN} rounded border disabled={saving}
+                    onClick={save}>
                     Save
                 </Button>
             </div>

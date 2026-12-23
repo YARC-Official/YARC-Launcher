@@ -26,6 +26,7 @@ const MoreDropdown: React.FC<Props> = (props: Props) => {
     const {
         activeProfile,
         folderState,
+        currentTask,
         openInstallFolder,
         uninstall,
         deleteProfile
@@ -54,7 +55,7 @@ const MoreDropdown: React.FC<Props> = (props: Props) => {
 
                 <Item 
                     onClick={async () => await uninstall()}
-                    disabled={folderState === ProfileFolderState.FirstDownload}>
+                    disabled={folderState === ProfileFolderState.FirstDownload || currentTask !== undefined}>
                     Uninstall
                 </Item>
                 <Item onClick={async () => await deleteProfile()}>

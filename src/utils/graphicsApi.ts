@@ -1,9 +1,9 @@
 import { GraphicsApi } from "@app/profiles/types";
 
-export const getApiLaunchArgument = (api: GraphicsApi): string => {
+export const getApiLaunchArgument = (api: GraphicsApi): string | undefined => {
     switch(api) {
         case GraphicsApi.Default:
-            return "";
+            return undefined;
         case GraphicsApi.D3D11:
             return "-force-d3d11";
         case GraphicsApi.D3D12:

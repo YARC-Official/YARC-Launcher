@@ -18,6 +18,14 @@ export type VersionList = {
     release: string,
 }[];
 
+export interface LaunchOptions {
+    executablePath: string,
+    arguments: string[],
+    offlineArgument?: string,
+    languageArgument?: string,
+    downloadLocationArgument?: string,
+}
+
 export interface Version {
     uuid: string,
     tag: string,
@@ -25,13 +33,7 @@ export interface Version {
     content: ReleaseContent[],
     alternatives?: Alternative[],
     launchOptions?: {
-        [platform in OS]?: {
-            executablePath: string,
-            arguments: string[],
-            offlineArgument?: string,
-            languageArgument?: string,
-            downloadLocationArgument?: string,
-        }
+        [platform in OS]?: LaunchOptions
     }
 }
 

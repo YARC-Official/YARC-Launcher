@@ -1,54 +1,69 @@
 import { Component } from "react";
+import { isEqual } from "lodash";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { ErrorDialog } from "./Dialogs/ErrorDialog";
 
 type DialogStore = {
     open: boolean,
+    id: number,
     props?: Record<string, unknown>,
     content?: typeof Component,
-    output?: string
+}
+
+interface RequestedDialog {
+    content: typeof Component,
+    props?: Record<string, unknown>,
+    onClose: ((output?: string) => void)[],
 }
 
 const store = createStore<DialogStore>(
-    () => ({open: false})
+    () => ({open: false, id: 0})
 );
 
-export const createAndShowDialog = async (content: typeof Component, props?: Record<string, unknown>): Promise<string|undefined> => {
-    const current = store.getState();
-    if (current.open) return;
+const requestedDialogs: RequestedDialog[] = [];
 
-    store.setState({
-        content,
-        props,
+const showFirstRequestedDialog = () => {
+    const [first] = requestedDialogs;
+    if (first === undefined) return;
+
+    store.setState(previous => ({
+        content: first.content,
+        props: first.props,
+        id: previous.id + 1,
         open: true,
-    });
+    }));
+};
 
-    return new Promise<string|undefined>((resolve) => {
-        const unsubscribe = store.subscribe(({open, output}) => {
-            if(open) return;
+export const createAndShowDialog = async (content: typeof Component, props?: Record<string, unknown>): Promise<string|undefined> => {
+    return new Promise<string | undefined>(resolve => {
+        const sameDialog = requestedDialogs.find(i => i.content === content && isEqual(i.props, props));
+        if (sameDialog !== undefined) {
+            sameDialog.onClose.push(resolve);
+            return;
+        }
 
-            unsubscribe();
-            resolve(output);
-        });
+        requestedDialogs.push({ content, props, onClose: [resolve] });
+        if (requestedDialogs.length === 1) {
+            showFirstRequestedDialog();
+        }
     });
 };
 
 export const closeDialog = (output?: string) => {
+    const closed = requestedDialogs.shift();
+    if (closed === undefined) return;
+
     store.setState({
-        open: false,
-        output
+        open: false
     });
+
+    closed.onClose.forEach(resolve => resolve(output));
+    showFirstRequestedDialog();
 };
 
 export const useDialog = () => {
     return useStore(store);
-};
-
-export const setDialogOpen = (open: boolean) => {
-    store.setState({
-        open
-    });
 };
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

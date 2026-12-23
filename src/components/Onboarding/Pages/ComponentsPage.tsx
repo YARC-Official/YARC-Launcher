@@ -4,27 +4,20 @@ import { useQuery } from "@tanstack/react-query";
 import { OnboardingIndex, OnboardingOption } from "./onboardingIndex";
 import ProfileIcon from "@app/components/ProfileIcon";
 import { localizeObject } from "@app/utils/localized";
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
+import { fetchOk } from "@app/utils/fetch";
 import { CheckmarkIcon } from "@app/assets/Icons";
 
 interface ComponentProps {
     option: OnboardingOption,
+    selected: boolean,
     setOption: (url: string, enabled: boolean) => void
 }
 
-const ComponentOption: React.FC<ComponentProps> = ({ option, setOption }: ComponentProps) => {
-    const [selected, setSelected] = useState<boolean>(option.selectedByDefault);
+const ComponentOption: React.FC<ComponentProps> = ({ option, selected, setOption }: ComponentProps) => {
     const localized = localizeObject(option, "en-US");
 
-    // Ensure options that are "selected by default" are actually selected
-    useEffect(() => {
-        setOption(option.url, option.selectedByDefault);
-    }, [option.selectedByDefault]);
-
-    return <div className={styles.componentOption} onClick={() => {
-        setSelected(!selected);
-        setOption(option.url, !selected);
-    }}>
+    return <div className={styles.componentOption} onClick={() => setOption(option.url, !selected)}>
         <div className={styles.left}>
             <ProfileIcon iconUrl={localized.iconUrl} className={styles.icon} />
             <div>
@@ -44,16 +37,21 @@ const ComponentOption: React.FC<ComponentProps> = ({ option, setOption }: Compon
 };
 
 interface Props {
-    profileUrls: string[],
-    setProfileUrls: React.Dispatch<React.SetStateAction<string[]>>,
+    profileUrls?: string[],
+    setProfileUrls: React.Dispatch<React.SetStateAction<string[] | undefined>>,
 }
 
 export const ComponentsPage: React.FC<Props> = ({ profileUrls, setProfileUrls }: Props) => {
     const onboardingIndexQuery = useQuery({
         queryKey: ["OnboardingIndex"],
-        queryFn: async (): Promise<OnboardingIndex> => await fetch(`${import.meta.env.VITE_RELEASES_SERVER_URL}/profiles/onboarding.json`)
+        queryFn: async (): Promise<OnboardingIndex> => await fetchOk(`${import.meta.env.VITE_RELEASES_SERVER_URL}/profiles/onboarding.json`, "components")
             .then(res => res.json())
     });
+
+    useEffect(() => {
+        const defaultUrls = onboardingIndexQuery.data?.filter(i => i.selectedByDefault).map(i => i.url);
+        setProfileUrls(previousUrls => previousUrls ?? defaultUrls);
+    }, [onboardingIndexQuery.data]);
 
     if (onboardingIndexQuery.isLoading) {
         return <>Loading...</>;
@@ -62,21 +60,18 @@ export const ComponentsPage: React.FC<Props> = ({ profileUrls, setProfileUrls }:
     const onboardingIndex = onboardingIndexQuery.data;
     if (onboardingIndexQuery.isError || onboardingIndex === undefined) {
         return <>
-            Error: {onboardingIndexQuery.error}
+            Error: {onboardingIndexQuery.error?.message ?? "No internet connection."}
         </>;
     }
 
     const setOption = (url: string, enabled: boolean) => {
-        if (enabled) {
-            if (!profileUrls.includes(url)) {
-                profileUrls.push(url);
-                setProfileUrls(profileUrls);
-            }
-        } else {
-            profileUrls = profileUrls.filter(i => i !== url);
-            setProfileUrls(profileUrls);
-        }
+        setProfileUrls((previousUrls = []) => {
+            const otherUrls = previousUrls.filter(i => i !== url);
+            return enabled ? [...otherUrls, url] : otherUrls;
+        });
     };
+
+    const isSelected = (option: OnboardingOption) => profileUrls?.includes(option.url) ?? false;
 
     const applications = onboardingIndex.filter(i => i.type === "application");
     const setlists = onboardingIndex.filter(i => i.type === "setlist");
@@ -93,7 +88,7 @@ export const ComponentsPage: React.FC<Props> = ({ profileUrls, setProfileUrls }:
                 <div className={styles.componentOptionContainer}>
                     {
                         applications.map(i =>
-                            <ComponentOption option={i} setOption={setOption} key={i.uuid} />
+                            <ComponentOption option={i} selected={isSelected(i)} setOption={setOption} key={i.uuid} />
                         )
                     }
                 </div>
@@ -103,7 +98,7 @@ export const ComponentsPage: React.FC<Props> = ({ profileUrls, setProfileUrls }:
                 <div className={styles.componentOptionContainer}>
                     {
                         setlists.map(i =>
-                            <ComponentOption option={i} setOption={setOption} key={i.uuid} />
+                            <ComponentOption option={i} selected={isSelected(i)} setOption={setOption} key={i.uuid} />
                         )
                     }
                 </div>
@@ -115,7 +110,7 @@ export const ComponentsPage: React.FC<Props> = ({ profileUrls, setProfileUrls }:
                     <div className={styles.componentOptionContainer}>
                         {
                             venues.map(i =>
-                                <ComponentOption option={i} setOption={setOption} key={i.uuid} />
+                                <ComponentOption option={i} selected={isSelected(i)} setOption={setOption} key={i.uuid} />
                             )
                         }
                     </div>

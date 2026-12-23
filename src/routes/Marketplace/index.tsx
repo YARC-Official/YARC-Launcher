@@ -30,7 +30,7 @@ function Marketplace() {
     const marketIndex = marketIndexQuery.data;
     if (marketIndexQuery.isError || marketIndex === undefined) {
         return <>
-            Error: {marketIndexQuery.error}
+            Error: {marketIndexQuery.error?.message ?? "No internet connection."}
         </>;
     }
 

@@ -41,11 +41,11 @@ function Queue() {
             }
 
             return <div className={styles.banner}>
-                <span className={styles.downloading_text}>DOWNLOADING</span>
+                <span className={styles.downloading_text}>{currentTask.isUninstall ? "UNINSTALLING" : "DOWNLOADING"}</span>
                 {currentTask?.getQueueEntry(true)}
                 <div className={styles.progress_container}>
                     <div className={styles.progress_info}>
-                        <PayloadProgress payload={payload} fullMode />
+                        <PayloadProgress payload={payload} defaultText={currentTask.isUninstall ? "Uninstalling" : undefined} fullMode />
                     </div>
                     <Progress.Root className={styles.progress_bar_root} value={getProgressValue()}>
                         <Progress.Indicator

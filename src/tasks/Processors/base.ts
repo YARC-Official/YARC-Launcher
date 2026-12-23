@@ -4,6 +4,7 @@ import { v4 as generateUUID } from "uuid";
 export interface IBaseTask {
     startedAt?: Date;
     taskUUID: string;
+    isUninstall: boolean;
 
     activeProfile: ActiveProfile;
     profilePath: string;

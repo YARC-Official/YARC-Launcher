@@ -9,6 +9,7 @@ import ProfileIcon from "@app/components/ProfileIcon";
 
 export class UninstallTask extends BaseTask implements IBaseTask {
     onFinish?: () => void;
+    isUninstall = true;
 
     constructor(profile: ActiveProfile, profilePath: string, onFinish?: () => void) {
         super(profile, profilePath);

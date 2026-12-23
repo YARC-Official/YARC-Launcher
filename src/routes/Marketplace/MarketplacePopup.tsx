@@ -4,6 +4,7 @@ import styles from "./MarketplacePopup.module.css";
 import { AddIcon, CloseIcon, InformationIcon, SongIcon, TimeIcon, VerifiedIcon } from "@app/assets/Icons";
 import { localizeMetadata, processAssetUrl } from "@app/profiles/utils";
 import { useQuery } from "@tanstack/react-query";
+import { fetchOk } from "@app/utils/fetch";
 import { ApplicationMetadata, Profile, SetlistMetadata } from "@app/profiles/types";
 import ProfileIcon from "@app/components/ProfileIcon";
 import Button, { ButtonColor } from "@app/components/Button";
@@ -24,7 +25,7 @@ const MarketplacePopup: React.FC<Props> = ({ marketplaceProfile, setSelectedProf
     const profileQuery = useQuery({
         enabled: marketplaceProfile !== undefined,
         queryKey: ["Profile", marketplaceProfile?.uuid],
-        queryFn: async (): Promise<Profile> => await fetch((marketplaceProfile as MarketplaceProfile).url)
+        queryFn: async (): Promise<Profile> => await fetchOk((marketplaceProfile as MarketplaceProfile).url, "profile")
             .then(res => res.json())
     });
 
@@ -40,7 +41,7 @@ const MarketplacePopup: React.FC<Props> = ({ marketplaceProfile, setSelectedProf
     const profile = profileQuery.data;
     if (profileQuery.isError || profile === undefined) {
         return <>
-            Error: {profileQuery.error}
+            Error: {profileQuery.error?.message ?? "No internet connection."}
         </>;
     }
 

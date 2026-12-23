@@ -1,4 +1,7 @@
+import { invoke } from "@tauri-apps/api/core";
 import { create } from "zustand";
+
+const CONNECTIVITY_CHECK_TIMEOUT_MS = 2000;
 
 interface OfflineStore {
     isOffline: boolean;
@@ -14,3 +17,12 @@ export const useOfflineStatus = create<OfflineStore>()((set) => ({
         });
     }
 }));
+
+export async function isCurrentlyOffline(): Promise<boolean> {
+    const connectivityCheck = invoke<boolean>("is_connected_to_internet").then(connected => !connected);
+    const offlineAfterTimeout = new Promise<boolean>(resolve => {
+        setTimeout(() => resolve(true), CONNECTIVITY_CHECK_TIMEOUT_MS);
+    });
+
+    return await Promise.race([connectivityCheck, offlineAfterTimeout]);
+}
